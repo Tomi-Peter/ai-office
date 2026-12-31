@@ -1,28 +1,9 @@
 import {SUPABASE_URL,PUBLISHABLE_KEY,SITE_URL} from "./config";
-type Session={access_token:string;refresh_token:string;expires_at:number};
-let session:Session|null=null;
-let refreshPromise:Promise<string>|null=null;
+import {createOfficeAuth} from "./auth.js";
 const common={"apikey":PUBLISHABLE_KEY,"Content-Type":"application/json"};
 function apiError(data:any,status:number){return new Error(typeof data?.message==="string"?data.message:typeof data?.msg==="string"?data.msg:"요청 실패 (HTTP "+status+")");}
-async function auth(path:string,body?:unknown,token?:string){const r=await fetch(SUPABASE_URL+"/auth/v1/"+path,{method:body===undefined?"GET":"POST",headers:{...common,...(token?{Authorization:"Bearer "+token}:{})},...(body===undefined?{}:{body:JSON.stringify(body)})});const d=await r.json().catch(()=>null);if(!r.ok)throw apiError(d,r.status);return d}
-export async function sendMagicLink(email:string){await auth("otp?redirect_to="+encodeURIComponent(SITE_URL),{email,create_user:true});}
-export function captureSession():boolean{
- const p=new URLSearchParams(location.hash.slice(1));if(!p.has("access_token")){if(p.has("error"))history.replaceState(null,"",location.pathname);return false;}
- const access_token=p.get("access_token")||"",refresh_token=p.get("refresh_token")||"",expires_at=Number(p.get("expires_at"))||Math.floor(Date.now()/1000)+Number(p.get("expires_in")||3600);
- history.replaceState(null,"",location.pathname);if(!access_token||!refresh_token)return false;session={access_token,refresh_token,expires_at};return true;
-}
-async function access(){
- if(!session)throw new Error("로그인 세션이 없습니다.");
- if(session.expires_at>Math.floor(Date.now()/1000)+60)return session.access_token;
- if(!refreshPromise)refreshPromise=(async()=>{const d=await auth("token?grant_type=refresh_token",{refresh_token:session?.refresh_token});session={access_token:d.access_token,refresh_token:d.refresh_token,expires_at:d.expires_at??Math.floor(Date.now()/1000)+d.expires_in};return session.access_token;})().finally(()=>{refreshPromise=null});
- return refreshPromise;
-}
-export async function validateOwner(){
- const token=await access();await auth("user",undefined,token);
- const r=await fetch(SUPABASE_URL+"/rest/v1/rpc/ai_office_is_owner",{method:"POST",headers:{...common,Authorization:"Bearer "+token},body:"{}"});
- if(!r.ok||await r.json()!==true)throw new Error("등록된 오피스 관리자 이메일만 이용할 수 있습니다.");
-}
-export async function logout(){const token=session?.access_token;session=null;if(token)try{await fetch(SUPABASE_URL+"/auth/v1/logout?scope=local",{method:"POST",headers:{...common,Authorization:"Bearer "+token}})}catch{}}
+export const officeAuth=createOfficeAuth({url:SUPABASE_URL,key:PUBLISHABLE_KEY,siteUrl:SITE_URL});
+const access=officeAuth.access;
 async function rest(path:string,method="GET",body?:unknown,representation=false){
  const token=await access();
  const r=await fetch(SUPABASE_URL+"/rest/v1/"+path,{method,headers:{...common,Authorization:"Bearer "+token,Prefer:representation?"return=representation":"return=minimal"},...(body===undefined?{}:{body:JSON.stringify(body)}),signal:AbortSignal.timeout(10000)});
