@@ -31,6 +31,12 @@ export async function writeOffice(path:string,b:any){
   const token=hex(crypto.getRandomValues(new Uint8Array(32))),token_hash=hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(token))));
   await rest("ai_office_agents","POST",{name,department,token_hash});return {ok:true,name,department,token,apikey:PUBLISHABLE_KEY,url:SUPABASE_URL};
  }
+ if(path==="activate-pickle"){
+  const token=hex(crypto.getRandomValues(new Uint8Array(32))),token_hash=hex(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(token))));
+  const result=await rest("rpc/ai_office_activate_pickle","POST",{new_hash:token_hash},true);
+  if(result!==true)throw new Error("최초 연결 키가 이미 발급되었거나 관리자 인증을 확인해야 합니다.");
+  return {ok:true,name:"Pickle",department:"개발",token,apikey:PUBLISHABLE_KEY,url:SUPABASE_URL};
+ }
  if(path==="revoke"){
   if(typeof b.id!=="string"||!/^[0-9a-f-]{36}$/i.test(b.id))throw new Error("잘못된 에이전트 ID");
   const records=await rest("ai_office_agents?id=eq."+encodeURIComponent(b.id)+"&select=id,active","PATCH",{active:false},true);if(!Array.isArray(records)||records.length!==1||records[0].active!==false)throw new Error("비활성화 결과를 확인할 수 없습니다.");return {ok:true};

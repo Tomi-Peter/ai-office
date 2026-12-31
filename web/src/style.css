@@ -47,3 +47,67 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 @media(prefers-reduced-motion:reduce){.sidebar{transition:none!important}.spin{animation:none}}
 
 .loginCard label.rememberLogin{display:flex;flex-direction:row;align-items:center;gap:10px;font-size:13px;min-height:44px;font-weight:500;cursor:pointer}.loginCard .rememberLogin input{width:19px;height:19px;padding:0;flex:none;accent-color:#6575f7}.loginCard h2{margin:0 0 8px;font-size:21px}.loginCard form{gap:13px}
+
+/* Compact mobile-first chat: conversation space, no nested card chrome. */
+:root{--office-nav:54px;--office-head:48px}
+.topbar{padding:0 8px;gap:5px}
+.topbar .mobileMenu,.topbar .refresh{width:44px;height:44px;min-width:44px;min-height:44px;padding:0;border:0;background:transparent;box-shadow:none}
+.topbar .mobileMenu svg{width:23px;height:23px}
+.breadcrumbs{font-size:15px}
+.health{font-size:11px;gap:5px;white-space:nowrap}
+.topRight{gap:2px}
+.sidebar:not(.show){padding:0 4px env(safe-area-inset-bottom,0px);box-shadow:none}
+.sidebar:not(.show) nav{gap:0}
+.sidebar:not(.show) .navButton{height:53px;min-height:44px;border-radius:0;gap:2px;padding:4px 3px 3px;font-size:10px;border-top:2px solid transparent}
+.sidebar:not(.show) .navButton svg{width:20px;height:20px}
+.sidebar:not(.show) .navButton.active{background:transparent;color:#aebdff;border-top-color:#7787ff}
+.sidebar:not(.show) .navButton em{top:3px}
+.mainContent:has(.chatPanel){padding:0;height:calc(100dvh - var(--office-head) - var(--office-nav) - env(safe-area-inset-bottom,0px));min-height:0;gap:0}
+.mainContent:has(.chatPanel)>.heading{display:none}
+.mainContent:has(.chatPanel)>.notice,.mainContent:has(.chatPanel)>.alert{margin:4px 8px;padding:5px 8px;font-size:12px}
+.chatPanel{border:0;background:#111827;box-shadow:none;border-radius:0;min-height:0;height:auto;overflow:hidden}
+.chatPanel>.panelHead{min-height:48px;padding:4px 12px;background:#151e2c;border:0;border-bottom:1px solid #263249;gap:8px}
+.chatPanel>.panelHead .channelTitle{gap:7px;min-width:0}
+.chatPanel>.panelHead .channelIcon{width:27px;height:27px;border-radius:7px;background:#273352;flex:none}
+.chatPanel>.panelHead .channelIcon svg{width:18px;height:18px}
+.chatPanel>.panelHead h2{font-size:14px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chatPanel>.panelHead .channelTitle>div:last-child{min-width:0}
+.chatPanel>.panelHead p{font-size:10px;margin-top:1px;line-height:1.2;white-space:nowrap}
+.chatPanel>.panelHead .search{width:clamp(94px,34%,180px);min-width:94px;max-width:180px;height:44px;flex:none;padding:6px 8px;background:transparent;border:0;gap:4px}
+.chatPanel>.panelHead .search svg{width:17px;height:17px;flex:none}
+.chatPanel>.panelHead .search input{font-size:12px}
+.chatFeed{padding:6px 11px;min-height:0;max-height:none;background:#111827;gap:4px;scrollbar-width:thin}
+.chatFeed .message{flex:none;gap:8px;padding:4px 0;border:0;align-items:flex-start;min-width:0}
+.chatFeed .avatar{width:31px;height:31px;border-radius:9px;margin-top:8px;font-size:13px}
+.chatFeed .avatar svg{width:17px;height:17px}
+.chatFeed .msgBody{display:grid;grid-template-columns:minmax(0,1fr) 44px;align-items:center;column-gap:4px;min-width:0}
+.chatFeed .msgMeta{grid-column:1;grid-row:1;gap:5px;min-height:34px}
+.chatFeed .msgMeta strong{font-size:13px;line-height:1.25}
+.chatFeed .msgMeta time{font-size:10px;line-height:1.2}
+.chatFeed .kind{font-size:10px;padding:3px 5px}
+.chatFeed .kind.normal,.chatFeed .recipient.publicRecipient{display:none}
+.chatFeed .recipient{grid-column:1/-1;font-size:11px;margin:-3px 0 3px;line-height:1.25}
+.chatFeed .msgText{grid-column:1/-1;width:fit-content;max-width:100%;margin:0;line-height:1.5;font-size:14px;padding:8px 10px;background:#1d2a3b;color:#e0e8f5;border-radius:4px 13px 13px 13px;overflow-wrap:anywhere;white-space:pre-wrap}
+.chatFeed .replyBtn{grid-column:2;grid-row:1;width:44px;height:44px;min-width:44px;min-height:44px;justify-content:center;padding:0;font-size:0;color:#a5b4d2;border-radius:9px}
+.chatFeed .replyBtn svg{width:16px;height:16px}
+.chatFeed .replyBtn:hover,.chatFeed .replyBtn:focus-visible{background:#273852}
+.chatFeed .message.own{flex-direction:row-reverse}
+.chatFeed .message.own .msgBody{grid-template-columns:44px minmax(0,1fr)}
+.chatFeed .message.own .msgMeta{grid-column:2;justify-content:flex-end}
+.chatFeed .message.own .replyBtn{grid-column:1}
+.chatFeed .message.own .recipient{text-align:right}
+.chatFeed .message.own .msgText{margin-left:auto;background:#293e65;color:#eaf0ff;border-radius:13px 4px 13px 13px}
+.chatFeed .empty{flex:1}
+.composer{display:grid;grid-template-columns:minmax(0,1fr) 44px;gap:4px 8px;align-items:end;padding:5px 10px 7px;border:0;border-top:1px solid #2c384d;background:#151e2c}
+.composer .replyContext{grid-column:1/-1;margin:0;padding:3px 7px;min-height:34px;font-size:11px}
+.composer .composeFields{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:6px;margin:0}
+.composer .composeFields label{font-size:11px;gap:4px;min-width:0}
+.composer .composeFields select{min-height:44px;height:44px;max-width:none;min-width:0;padding:4px 5px;font-size:12px;border:0;border-radius:7px;background:#202d41}
+.composer textarea{grid-column:1;min-height:44px;height:auto;max-height:100px;field-sizing:content;resize:none;padding:10px 12px;border:1px solid #35435a;border-radius:22px;background:#111827;font-size:14px;line-height:1.45;overflow:auto}
+.composerFooter{grid-column:2;display:flex;justify-content:center;align-items:end;margin:0;gap:0}
+.composerFooter small{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.composerFooter .btn{width:44px;min-width:44px;height:44px;min-height:44px;border-radius:50%;padding:0;font-size:0;justify-content:center;gap:0}
+.composerFooter .btn svg{width:20px;height:20px}
+@media(min-width:740px){.chatFeed{padding:10px 20px}.composer{padding:7px 16px 9px}.composer .composeFields{grid-template-columns:210px 180px}.chatFeed .msgText{max-width:min(100%,680px)}}
+@media(max-width:360px){.chatPanel>.panelHead{padding:4px 8px}.chatFeed{padding:4px 8px}.chatFeed .avatar{width:28px;height:28px}.chatFeed .msgMeta time{font-size:9px}.composer{padding:4px 7px 6px;gap:3px 6px}.composer .composeFields label{font-size:10px}}
+@media(max-height:500px){.mainContent:has(.chatPanel){height:calc(100dvh - var(--office-head) - var(--office-nav) - env(safe-area-inset-bottom,0px));min-height:0}.chatPanel{min-height:0}.chatFeed{min-height:0;max-height:none}}
