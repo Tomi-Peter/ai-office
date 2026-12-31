@@ -187,3 +187,14 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 }
 @media(prefers-reduced-motion:reduce){.sidebar{transition:none!important}.reportBackdrop,.reportModal{animation:none}}
 .reportModal:focus{outline:none}
+
+/* Mobile KPI stats: all four cards in one horizontal row (4 columns). */
+@media(max-width:739.98px){
+ .stats{grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-bottom:14px}
+ .stat{flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:4px;padding:10px 3px;min-width:0;border-radius:11px}
+ .statIcon{width:27px;height:27px;border-radius:8px}
+ .statIcon svg{width:15px;height:15px}
+ .stat>div{min-width:0;display:flex;flex-direction:column;align-items:center;gap:1px}
+ .stat p{font-size:11px;line-height:1.25;letter-spacing:-.2px;white-space:nowrap}
+ .stat strong{font-size:20px;line-height:1.15;font-variant-numeric:tabular-nums}
+}
