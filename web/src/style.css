@@ -111,3 +111,11 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 @media(min-width:740px){.chatFeed{padding:10px 20px}.composer{padding:7px 16px 9px}.composer .composeFields{grid-template-columns:210px 180px}.chatFeed .msgText{max-width:min(100%,680px)}}
 @media(max-width:360px){.chatPanel>.panelHead{padding:4px 8px}.chatFeed{padding:4px 8px}.chatFeed .avatar{width:28px;height:28px}.chatFeed .msgMeta time{font-size:9px}.composer{padding:4px 7px 6px;gap:3px 6px}.composer .composeFields label{font-size:10px}}
 @media(max-height:500px){.mainContent:has(.chatPanel){height:calc(100dvh - var(--office-head) - var(--office-nav) - env(safe-area-inset-bottom,0px));min-height:0}.chatPanel{min-height:0}.chatFeed{min-height:0;max-height:none}}
+
+/* Agent actions fit within narrow mobile rows. */
+.agentRow{display:grid;grid-template-columns:32px minmax(0,1fr) auto;gap:6px 9px;align-items:center;padding:12px}
+.agentRow .avatar{width:32px;height:32px}
+.agentRow>div{min-width:0}
+.agentRow .agentActions{grid-column:2/-1;display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap}
+.agentRow .agentActions .btn{min-height:44px;min-width:64px;padding:7px 11px;font-size:12px}
+.agentRow .status{font-size:11px}
