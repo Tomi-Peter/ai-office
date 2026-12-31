@@ -198,3 +198,17 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
  .stat p{font-size:11px;line-height:1.25;letter-spacing:-.2px;white-space:nowrap}
  .stat strong{font-size:20px;line-height:1.15;font-variant-numeric:tabular-nums}
 }
+
+/* Compact reports header on mobile: tighter title, stats gap, filter card. */
+@media(max-width:739.98px){
+ .mainContent{padding-top:10px}
+ .heading{margin:0 0 8px;min-height:0;align-items:center}
+ .heading h1{font-size:19px;line-height:1.2;letter-spacing:-.5px}
+ .stats{margin-bottom:9px}
+ .panelHead.reportsHead{padding:8px 10px;min-height:0;gap:6px}
+ .reportsHead .tabs{gap:3px}
+ .reportsHead .tabs button{padding:6px 8px;font-size:12.5px}
+ .reportsHead .filters{gap:6px}
+ .reportsHead .filters select{min-height:34px;padding:5px 22px 5px 8px;font-size:13px}
+ .reportsHead .search{min-height:34px;height:34px;padding:5px 8px}
+}

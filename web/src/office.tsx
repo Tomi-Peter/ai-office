@@ -107,7 +107,7 @@ POST는 Prefer: return=minimal 헤더를 사용합니다. HTTP 2xx 응답만 성
   <main className="workspace">
    <header className="topbar"><button className="mobileMenu smallIcon" onClick={()=>setMobile(!mobile)} aria-label="메뉴" aria-expanded={mobile}><Menu/></button><div className="breadcrumbs">AI Office <span>/</span> <b>{title[tab]}</b></div><div className="topRight"><span className={"health "+(Object.keys(errors).length?"bad":"")}><i/><span className="healthText">{health}</span></span><AppButton className="refresh" onClick={refresh} disabled={loading}><RefreshCw size={17} className={loading?"spin":""}/><span>새로고침</span></AppButton></div></header>
    <div className="mainContent">
-    <div className="heading"><div><h1>{title[tab]}</h1><p>{tab==="reports"?"에이전트의 진행 상황과 업무 완료를 확인하세요.":"에이전트를 등록하고 각자의 전용 API 키로 연결하세요."}</p></div>{tab==="reports"?<AppButton className="primary" onClick={()=>setModal("report")}><Plus size={18}/> 보고 작성</AppButton>:<AppButton className="primary" onClick={()=>{setName("");setDepartment("");setModal("agent")}}><Plus size={18}/> 에이전트 등록</AppButton>}</div>
+    <div className="heading"><div><h1>{title[tab]}</h1><p>{tab==="reports"?"에이전트의 진행 상황과 업무 완료를 확인하세요.":"에이전트를 등록하고 각자의 전용 API 키로 연결하세요."}</p></div>{tab==="agents"&&<AppButton className="primary" onClick={()=>{setName("");setDepartment("");setModal("agent")}}><Plus size={18}/> 에이전트 등록</AppButton>}</div>
     {sectionError&&<div className="alert" role="alert"><AlertCircle size={19}/><span>{sectionError}{loaded&&last?" · 기존 데이터가 표시될 수 있습니다.":""}</span><button onClick={refresh}>다시 시도</button></div>}
     {notice&&<div className="notice" role="status">{notice}<button className="smallIcon" onClick={()=>setNotice("")}><X size={16}/></button></div>}
     {tab==="reports"&&<>
