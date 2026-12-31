@@ -119,3 +119,18 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 .agentRow .agentActions{grid-column:2/-1;display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap}
 .agentRow .agentActions .btn{min-height:44px;min-width:64px;padding:7px 11px;font-size:12px}
 .agentRow .status{font-size:11px}
+
+/* Stable, name-based agent identities. No external assets or DB credentials. */
+.avatar,.tinyAvatar{font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;font-weight:600;line-height:1}
+.avatar.profile-pm,.tinyAvatar.profile-pm{background:#123e45;color:#85e5df;border:1px solid #245e65}
+.avatar.profile-dev,.tinyAvatar.profile-dev{background:#203b26;color:#b1ec94;border:1px solid #3b5d35}
+.avatar.profile-creative,.tinyAvatar.profile-creative{background:#3d2f52;color:#dab9ff;border:1px solid #63477d}
+.avatar.profile-owner,.tinyAvatar.profile-owner{background:#293d67;color:#b8d0ff;border:1px solid #465f8a}
+.profileName.profile-pm{color:#85e5df}
+.profileName.profile-dev{color:#b1ec94}
+.profileName.profile-creative{color:#dab9ff}
+.profileName.profile-owner{color:#b8d0ff}
+.avatar:not(.profile-other){font-size:20px}
+.chatFeed .avatar:not(.profile-other),.agentRow .avatar:not(.profile-other){font-size:16px}
+.tinyAvatar:not(.profile-other){font-size:15px}
+.avatar.profile-other,.tinyAvatar.profile-other{font-family:inherit}

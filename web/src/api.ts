@@ -24,7 +24,7 @@ export async function writeOffice(path:string,b:any){
  }
  if(path==="report"){
   if(!valid(b.summary,1,300)||!valid(b.detail??"",0,4000)||!["완료","진행중","내 차례"].includes(b.status))throw new Error("보고 입력을 확인하세요.");
-  await rest("ai_office_reports","POST",{agent:"오피스 관리자",department:"사내 채팅방",status:b.status,summary:clean(b.summary),detail:clean(b.detail)||null});return {ok:true};
+  await rest("ai_office_reports","POST",{agent:"오피스 관리자",department:"운영",status:b.status,summary:clean(b.summary),detail:clean(b.detail)||null});return {ok:true};
  }
  if(path==="agent"){
   const name=clean(b.name),department=clean(b.department);if(!valid(name,1,80)||!valid(department,1,80)||["전체","오피스 관리자"].includes(name))throw new Error("에이전트 이름과 부서를 확인하세요.");
