@@ -212,3 +212,47 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
  .reportsHead .filters select{min-height:34px;padding:5px 22px 5px 8px;font-size:13px}
  .reportsHead .search{min-height:34px;height:34px;padding:5px 8px}
 }
+
+/* Report delete: detail footer button + confirmation dialog (owner-only action). */
+.reportModalFoot{flex:none;display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:8px 12px;background:#151d2d;border-top:1px solid #263349}
+.reportDeleteBtn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;min-width:44px;padding:0 14px;border-radius:10px;border:1px solid #5d3340;background:transparent;color:#ff97a5;font-size:13px;font-weight:650;white-space:nowrap}
+.reportDeleteBtn:hover{background:#38222d;border-color:#7a4150;color:#ffb6c0}
+.reportDeleteBtn:active{background:#452a36}
+.confirmBackdrop{position:fixed;inset:0;z-index:40;background:#050912dc;-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px);display:flex;align-items:center;justify-content:center;padding:16px;animation:reportFade .14s ease-out}
+.confirmModal{width:min(100%,420px);max-height:calc(100dvh - 32px);overflow-y:auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:9px;padding:18px 18px 16px;background:#192233;border:1px solid #513746;border-radius:18px;box-shadow:0 24px 70px #02060fcc;animation:reportRise .16s ease-out;scrollbar-width:thin}
+.confirmIcon{flex:none;width:44px;height:44px;display:grid;place-items:center;border-radius:12px;background:#38222d;border:1px solid #5d3340;color:#ff97a5}
+.confirmModal h2{margin:0;font-size:18px;line-height:1.35;letter-spacing:-.3px;color:#f4f7ff}
+.confirmTarget{margin:0;padding:8px 10px;border-radius:8px;background:#111827;border:1px solid #2f3c54;color:#e9eef9;font-size:14px;font-weight:650;line-height:1.45;white-space:pre-wrap;word-break:keep-all;overflow-wrap:anywhere;max-height:20dvh;overflow-y:auto;scrollbar-width:thin}
+.confirmWarning{margin:0;font-size:13.5px;line-height:1.55;color:#ffc9d0;word-break:keep-all;overflow-wrap:anywhere}
+.confirmError{display:flex;align-items:flex-start;gap:8px;padding:9px 11px;border-radius:9px;background:#3c2326;border:1px solid #6b353c;color:#ffc7ce;font-size:13px;line-height:1.5}
+.confirmError svg{flex:none;margin-top:1px}
+.confirmError span{flex:1;min-width:0;overflow-wrap:anywhere}
+.confirmActions{display:flex;gap:10px;margin-top:3px}
+.confirmCancel,.confirmDelete{flex:1;display:inline-flex;align-items:center;justify-content:center;min-height:48px;min-width:44px;padding:0 14px;border-radius:11px;font-size:15px;font-weight:700;white-space:nowrap}
+.confirmCancel{background:#243152;border:1px solid #3a4a6b;color:#e3ebfa}
+.confirmCancel:hover:not(:disabled){background:#30416a}
+.confirmDelete{background:#d1424f;border:1px solid #e05764;color:#fff}
+.confirmDelete:hover:not(:disabled){background:#bf3744}
+.confirmModal button:disabled{opacity:.55}
+@media(min-width:740px){
+ .reportModalFoot{padding:9px 16px}
+ .confirmBackdrop{padding:24px}
+ .confirmModal{padding:20px 20px 18px}
+}
+@media(max-height:480px){
+ .confirmBackdrop{padding:10px}
+ .confirmModal{max-height:calc(100dvh - 20px);padding:12px 14px 12px;gap:6px}
+ .confirmIcon{width:34px;height:34px;border-radius:9px}
+ .confirmModal h2{font-size:16px}
+ .confirmTarget{max-height:14dvh;padding:6px 8px;font-size:13px}
+ .confirmWarning{font-size:12.5px;line-height:1.45}
+ .confirmActions{margin-top:1px}
+ .confirmCancel,.confirmDelete{min-height:44px}
+}
+@media(prefers-reduced-motion:reduce){.confirmBackdrop,.confirmModal{animation:none}}
+
+/* Delete success toast: fixed overlay so the list scroll position never shifts. */
+.toast{position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);z-index:35;display:inline-flex;align-items:center;gap:8px;max-width:calc(100vw - 24px);padding:10px 14px;border-radius:12px;background:#173d31;border:1px solid #2c6a52;color:#a5f0c2;font-size:13.5px;font-weight:650;line-height:1.4;box-shadow:0 10px 30px #02060f99;animation:reportFade .16s ease-out;pointer-events:none}
+.toast svg{flex:none}
+.toast span{min-width:0;overflow-wrap:anywhere}
+@media(prefers-reduced-motion:reduce){.toast{animation:none}}
