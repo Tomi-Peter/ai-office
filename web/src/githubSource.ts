@@ -25,11 +25,18 @@
 //   * [QA_HOLD] is sticky on the current HEAD: a later [WORK_STARTED] / [WORK_REQUEST] /
 //     [OWNER_APPROVED] acknowledgement cannot regress HOLD → 진행중/대기. Only a newer valid
 //     trusted [QA_READY] (or a valid [QA_PASS] with matching handoff) starts a new round.
-//   * 완료 requires the complete trusted chain on the same 업무 ID + current HEAD SHA:
-//     [QA_READY] → [QA_PASS] (matching handoff ID, not superseded by a later [QA_HOLD]) →
-//     [FINAL_APPROVED] with concrete approval/reference evidence (GitHub URL, #issuecomment-N,
-//     PR/issue ref, approval ID) → [WORK_COMPLETED] with concrete completion evidence (GitHub
-//     URL, merge/commit SHA, release URL, PR/issue ref). Bare markers never promote, and an
+//   * 완료 requires the complete trusted chain on the same 업무 ID + current HEAD SHA and in
+//     STRICT event order (created_at, tie-broken by comment ID): latest valid [QA_READY] <
+//     [QA_PASS] (matching handoff ID, not superseded by a later [QA_HOLD]) < [FINAL_APPROVED] <
+//     [WORK_COMPLETED]. A completion before the final approval (or before QA_PASS) never
+//     satisfies the chain; a later valid completion after the approval does.
+//   * Evidence must be concrete AND linked to this item (repo + item number + thread): same-repo
+//     https://github.com/<repo>/pull/<number> or /issues/<number> (well-formed #issuecomment-N
+//     anchor), /commit/<sha> (7–40 hex, distinct from the bare HEAD SHA) or /releases/tag/<tag>;
+//     `#issuecomment-<id>` must match a real comment in this thread; an approval ID needs a real
+//     alphanumeric token value (≥8 chars, letters + digits); completion accepts an explicitly
+//     labeled merge/commit SHA distinct from HEAD. Empty/punctuation-only labels (`승인 근거:`
+//     alone) and unrelated third-party URLs never count. Bare markers never promote, and an
 //     active HOLD blocks completion; ignored/unverified markers are counted and shown in detail.
 //   * Linked issue/PR entries sharing an 업무 ID (or an explicit issue ref from the PR body) merge
 //     by valid explicit marker timestamp/priority — never by raw updated_at of plain comments.
@@ -320,13 +327,21 @@ export function extractHandoffCommentIds(text: unknown): string[] {
   return Array.from(ids);
 }
 
-const GITHUB_EVIDENCE_URL_RE = /https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:[/#?][^\s)\]>"'`]*)?/i;
-const ISSUE_COMMENT_REF_RE = /#issuecomment-\d+\b/i;
-const PR_ISSUE_REF_RE = /(?:^|[\s(,·:])(?:PR|MR|pull(?:\s*request)?|issue|이슈)\s*[:#]?\s*(?:https?:\/\/\S+|#?\d+)\b/i;
-const HASH_NUMBER_REF_RE = /(?:^|[\s(,·:])#\d{1,7}\b/;
-const APPROVAL_ID_RE = /(?:승인\s*(?:ID|번호|참조|근거|문서)|approval\s*(?:id|ref|reference))\s*[:：#=]/i;
-const RELEASE_REF_RE = /(?:릴리스|release|배포)\s*(?:URL|url|링크|주소|태그|tag|버전|version)?\s*[:：=]?\s*(?:https?:\/\/\S+|v?\d+\.\d+(?:\.\d+)?)/i;
-const COMMIT_SHA_LABEL_RE = /(?:merge\s*commit|merge|병합\s*커밋|머지\s*커밋|병합|머지|commit|커밋|revision|리비전)\s*(?:sha|SHA|해시)?\s*[:：#=]\s*[`*]?[0-9a-f]{7,40}\b/i;
+export type ConcreteEvidenceContext = {
+  /** Item repository (owner/name); the GitHub evidence URL must belong to this repository. */
+  repo?: string | null;
+  /** Item PR/issue number; `/pull/<number>` or `/issues/<number>` evidence must match it (or a linked issue). */
+  number?: number | string | null;
+  headSha?: string | null;
+  /** Comment ID of the valid [QA_PASS] that anchors the completion chain. */
+  qaPassCommentId?: string | number | null;
+  /** Comment ID of the latest valid trusted [QA_READY] handoff anchor. */
+  handoffCommentId?: string | number | null;
+  /** Comment IDs that actually exist in this item's thread (for `#issuecomment-<id>` evidence). */
+  validCommentIds?: readonly (string | number)[] | null;
+  /** Issue numbers explicitly linked to this item (e.g. `Ref #7` in the PR body). */
+  linkedIssueNumbers?: readonly (number | string)[] | null;
+};
 
 /** Removes the marker's own HEAD SHA declaration so it is never mistaken for evidence. */
 function stripHeadShaDeclarations(text: string): string {
@@ -335,25 +350,187 @@ function stripHeadShaDeclarations(text: string): string {
     .replace(/검증\s*대상\s*[:：]\s*[`*]?[0-9a-f]{7,40}\b/gi, " ");
 }
 
+function positiveIntValue(value: unknown): number | null {
+  if (typeof value === "number") return Number.isInteger(value) && value > 0 ? value : null;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const n = Number(value.trim());
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+/** A commit SHA is concrete completion evidence only when it is distinct from the bare HEAD SHA. */
+function isDistinctCommitSha(sha: string, headLower: string | null): boolean {
+  const s = sha.trim().toLowerCase();
+  if (!/^[0-9a-f]{7,40}$/.test(s)) return false;
+  if (!headLower) return true;
+  const h = headLower.trim().toLowerCase();
+  if (!h) return true;
+  if (s === h) return false;
+  // A shortened prefix of the current HEAD still names the HEAD commit itself.
+  if (h.startsWith(s)) return false;
+  return true;
+}
+
+function parseGitHubEvidenceUrl(raw: string): { slug: string; segments: string[]; fragment: string } | null {
+  const trimmed = raw.trim().replace(/[.,;:!?]+$/g, "");
+  const m = trimmed.match(/^https:\/\/github\.com\/([^/?#\s]+)\/([^/?#\s]+)([/?#].*)?$/i);
+  if (!m) return null;
+  const slug = `${m[1]}/${m[2].replace(/\.git$/i, "")}`.toLowerCase();
+  let rest = m[3] ?? "";
+  let fragment = "";
+  const hashIdx = rest.indexOf("#");
+  if (hashIdx >= 0) {
+    fragment = rest.slice(hashIdx + 1);
+    rest = rest.slice(0, hashIdx);
+  }
+  const queryIdx = rest.indexOf("?");
+  if (queryIdx >= 0) rest = rest.slice(0, queryIdx);
+  const segments = rest.split("/").filter((s) => s.length > 0);
+  return { slug, segments, fragment };
+}
+
 /**
- * Concrete evidence required beyond a bare marker + 업무 ID + HEAD SHA.
- * - approval (FINAL_APPROVED): GitHub URL, #issuecomment-N, PR/issue reference or approval ID.
- * - completion (WORK_COMPLETED): the above plus merge/commit SHA, release URL/tag or an extra
- *   commit SHA different from the current HEAD SHA.
+ * A GitHub URL is linked evidence only when it belongs to the item's own repository (or the
+ * allowlisted repositories when no context is supplied) AND points at an actual artifact of this
+ * item: `/pull/<number>`, `/issues/<number>` (with a well-formed `#issuecomment-<digits>` anchor
+ * when present), `/commit/<sha>` (real 7–40 hex SHA distinct from the bare HEAD declaration), or
+ * `/releases/tag/<tag>`. An unrelated third-party repository URL or another item's number never
+ * qualifies.
  */
-export function hasConcreteEvidence(body: unknown, headSha: string | null, kind: "approval" | "completion"): boolean {
+function isLinkedGitHubEvidenceUrl(
+  raw: string,
+  opts: { repoSlugs: ReadonlySet<string>; itemNumbers: ReadonlySet<number> | null; headLower: string | null },
+): boolean {
+  const parsed = parseGitHubEvidenceUrl(raw);
+  if (!parsed) return false;
+  if (!opts.repoSlugs.has(parsed.slug)) return false;
+  if (parsed.fragment) {
+    const fm = parsed.fragment.match(/^issuecomment-(.*)$/i);
+    // A comment anchor must carry a real numeric comment ID, never an empty/placeholder value.
+    if (fm && !/^\d+$/.test(fm[1])) return false;
+  }
+  const head = (parsed.segments[0] ?? "").toLowerCase();
+  if (head === "pull" || head === "issues") {
+    const num = positiveIntValue(parsed.segments[1]);
+    if (num === null) return false;
+    if (opts.itemNumbers && !opts.itemNumbers.has(num)) return false;
+    return true;
+  }
+  if (head === "commit") {
+    return isDistinctCommitSha(parsed.segments[1] ?? "", opts.headLower);
+  }
+  if (head === "releases" && (parsed.segments[1] ?? "").toLowerCase() === "tag") {
+    let tag = parsed.segments[2] ?? "";
+    try {
+      tag = decodeURIComponent(tag);
+    } catch {
+      // keep raw tag
+    }
+    return /[A-Za-z0-9]/.test(tag);
+  }
+  return false;
+}
+
+/**
+ * Concrete evidence required beyond a bare marker + 업무 ID + HEAD SHA, linked to THIS item.
+ * - approval (FINAL_APPROVED): same-repo GitHub URL to this item's PR/issue (or commit/release),
+ *   an `#issuecomment-<id>` that is a real comment in this item's thread, an explicit PR/issue ref
+ *   to this item, or an approval ID label with a real alphanumeric token value (≥8 chars, letters
+ *   + digits). Empty/punctuation-only labels (`승인 근거:` alone) never count.
+ * - completion (WORK_COMPLETED): same-repo GitHub URL to this item's PR/issue/commit/release, a
+ *   thread `#issuecomment-<id>`, an explicit same-item PR/issue ref, or an explicitly labeled
+ *   merge/commit SHA distinct from the bare HEAD SHA.
+ * Unrelated third-party URLs, unrelated PR/issue numbers, the marker's own HEAD SHA and empty
+ * labels return false so the item stays QA 검증중 instead of promoting to 완료.
+ */
+export function hasConcreteEvidence(
+  body: unknown,
+  headSha: string | null,
+  kind: "approval" | "completion",
+  context?: ConcreteEvidenceContext | null,
+): boolean {
   if (typeof body !== "string") return false;
   const text = stripHeadShaDeclarations(body);
-  if (GITHUB_EVIDENCE_URL_RE.test(text)) return true;
-  if (ISSUE_COMMENT_REF_RE.test(text)) return true;
-  if (PR_ISSUE_REF_RE.test(text)) return true;
-  if (HASH_NUMBER_REF_RE.test(text)) return true;
-  if (APPROVAL_ID_RE.test(text)) return true;
-  if (kind === "completion") {
-    if (RELEASE_REF_RE.test(text)) return true;
-    if (COMMIT_SHA_LABEL_RE.test(text)) return true;
-    const shas = text.match(/\b[0-9a-f]{40}\b/gi) ?? [];
-    if (shas.some((s) => s.toLowerCase() !== (headSha ?? "").toLowerCase())) return true;
+  const ctx = context ?? null;
+
+  const rawHead = ctx?.headSha ?? headSha;
+  const headLower = typeof rawHead === "string" && rawHead.trim() ? rawHead.trim().toLowerCase() : null;
+
+  const repoSlugs = new Set<string>();
+  const repoCtx = typeof ctx?.repo === "string" ? ctx.repo.trim().toLowerCase() : "";
+  if (/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/.test(repoCtx)) repoSlugs.add(repoCtx);
+  else for (const r of ALLOWED_GITHUB_REPOS) repoSlugs.add(r.toLowerCase());
+
+  let itemNumbers: Set<number> | null = null;
+  if (ctx) {
+    const nums = new Set<number>();
+    const n = positiveIntValue(ctx.number);
+    if (n !== null) nums.add(n);
+    for (const li of ctx.linkedIssueNumbers ?? []) {
+      const x = positiveIntValue(li);
+      if (x !== null) nums.add(x);
+    }
+    if (nums.size > 0) itemNumbers = nums;
+  }
+
+  const commentIds = new Set<string>();
+  const addCommentId = (v: unknown) => {
+    const s = v === null || v === undefined ? "" : String(v).trim();
+    if (/^\d+$/.test(s)) commentIds.add(s);
+  };
+  addCommentId(ctx?.qaPassCommentId);
+  addCommentId(ctx?.handoffCommentId);
+  for (const v of ctx?.validCommentIds ?? []) addCommentId(v);
+
+  // 1) GitHub URLs: must belong to this repo and point at this item's artifact.
+  const urlRe = /https:\/\/github\.com\/[^\s)\]}>"'`<]+/gi;
+  const urls: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = urlRe.exec(text))) {
+    const cleaned = m[0].replace(/[.,;:!?]+$/g, "");
+    urls.push(cleaned);
+    if (isLinkedGitHubEvidenceUrl(cleaned, { repoSlugs, itemNumbers, headLower })) return true;
+  }
+  // Everything below ignores URL text so a third-party URL cannot leak in via another pattern.
+  let rest = text;
+  for (const u of urls) rest = rest.split(u).join(" ");
+
+  // 2) Explicit `#issuecomment-<id>`: only when it matches a real comment in this item's thread.
+  if (commentIds.size > 0) {
+    const commentRefRe = /(?:^|[^/\w-])#issuecomment-(\d+)\b/gi;
+    while ((m = commentRefRe.exec(rest))) {
+      if (commentIds.has(m[1])) return true;
+    }
+  }
+
+  // 3) Explicit PR/issue reference: only when it names this item or a linked issue.
+  const prRefRe = /(?:^|[\s(,·:\[])(?:PR|MR|pull\s*request|pull|issue|이슈)\s*(?:번호)?\s*[:#]\s*#?(\d{1,7})\b/gi;
+  while ((m = prRefRe.exec(rest))) {
+    const n = positiveIntValue(m[1]);
+    if (n === null) continue;
+    if (itemNumbers) {
+      if (itemNumbers.has(n)) return true;
+    } else {
+      return true;
+    }
+  }
+
+  if (kind === "approval") {
+    // 4a) Approval ID label must carry a real alphanumeric token value (letters + digits, ≥8 chars).
+    // Same-line value only: `[ \t]*` never crosses a newline, so a bare `승인 근거:` label is empty.
+    const approvalIdRe = /(?:승인\s*(?:ID|id|번호|참조|문서|코드|근거)|approval\s*(?:id|ref|reference|code))[ \t]*[:：#=][ \t]*[`*]?([A-Za-z0-9][A-Za-z0-9._-]*)/gi;
+    while ((m = approvalIdRe.exec(rest))) {
+      const token = m[1];
+      if (token.length >= 8 && /[A-Za-z]/.test(token) && /[0-9]/.test(token)) return true;
+    }
+    return false;
+  }
+
+  // 4b) Completion: merge/commit SHA explicitly labeled, distinct from the marker's HEAD SHA.
+  const commitLabelRe = /(?:merge\s*commit|merge\s*sha|merge|병합\s*커밋|머지\s*커밋|병합|머지|commit|커밋|revision|리비전)(?:[ \t]*(?:sha|해시|hash))?[ \t]*[:：#=][ \t]*[`*]?([0-9a-f]{7,40})\b/gi;
+  while ((m = commitLabelRe.exec(rest))) {
+    if (isDistinctCommitSha(m[1], headLower)) return true;
   }
   return false;
 }
@@ -425,15 +602,36 @@ function deriveItemBusinessId(body: string | null | undefined, ordered: readonly
   return best;
 }
 
+/** Strict event order: created_at timestamp first, then numeric comment ID. */
+function effectiveEventOrder(a: EffectiveEvent, b: EffectiveEvent): number {
+  const ta = a.at ? Date.parse(a.at) : NaN;
+  const tb = b.at ? Date.parse(b.at) : NaN;
+  const va = Number.isFinite(ta) ? ta : 0;
+  const vb = Number.isFinite(tb) ? tb : 0;
+  if (va !== vb) return va - vb;
+  const ia = a.commentId !== null ? Number(a.commentId) : NaN;
+  const ib = b.commentId !== null ? Number(b.commentId) : NaN;
+  const na = Number.isFinite(ia) ? ia : 0;
+  const nb = Number.isFinite(ib) ? ib : 0;
+  return na - nb;
+}
+
 export function resolveGitHubStatus(input: {
   repo: string;
+  /** Item PR/issue number; used to verify `/pull/<number>` and `/issues/<number>` evidence. */
+  number?: number | string | null;
+  /** Explicitly linked issue numbers (e.g. `Ref #7` in the PR body) accepted as item artifacts. */
+  linkedIssueNumbers?: readonly (number | string)[] | null;
   headSha?: string | null;
   body?: string | null;
   comments: readonly GitHubCommentInput[];
 }): ResolvedGitHubStatus | null {
   const repo = input.repo;
   const head = typeof input.headSha === "string" && /^[0-9a-f]{40}$/i.test(input.headSha.trim()) ? input.headSha.trim().toLowerCase() : null;
+  const itemNumber = positiveIntValue(input.number);
+  const linkedIssueNumbers = (input.linkedIssueNumbers ?? []).map((n) => positiveIntValue(n)).filter((n): n is number => n !== null);
   const ordered = normalizeComments(input.comments);
+  const allCommentIds = ordered.map((c) => String(c.id));
   const effective: EffectiveEvent[] = [];
   let staleShaMarkers = 0;
   let ignoredNoticeMarkers = 0;
@@ -441,6 +639,7 @@ export function resolveGitHubStatus(input: {
   let ignoredBusinessIdMarkers = 0;
   let ignoredHandoffMarkers = 0;
   let latestReadyId: string | null = null;
+  let latestReadyEvent: EffectiveEvent | null = null;
 
   // Business ID: issue/PR body first, otherwise the most recent non-privileged marker comment's
   // 업무 ID, otherwise the majority 업무 ID in non-cross-repo comments. Never from titles.
@@ -512,7 +711,10 @@ export function resolveGitHubStatus(input: {
       businessId: markerBusinessId,
       body,
     });
-    if (marker.tag === "QA_READY") latestReadyId = commentId;
+    if (marker.tag === "QA_READY") {
+      latestReadyId = commentId;
+      latestReadyEvent = effective[effective.length - 1];
+    }
   }
 
   type StateEvent = { status: GitHubStatus; note: string; tag: GitHubMarkerTag; commentId: string | null; at: string | null };
@@ -527,6 +729,19 @@ export function resolveGitHubStatus(input: {
   let ignoredUnverifiedApprovalMarkers = 0;
   let ignoredUnverifiedCompletionMarkers = 0;
   let holdSuppressedMarkers = 0;
+
+  // Evidence for FINAL_APPROVED / WORK_COMPLETED must link to THIS item: same repository, this
+  // PR/issue number (or a linked issue), a real comment ID in this thread, or a SHA distinct
+  // from the bare HEAD declaration.
+  const evidenceContext = (pass: EffectiveEvent | null): ConcreteEvidenceContext => ({
+    repo,
+    number: itemNumber,
+    headSha: head,
+    qaPassCommentId: pass?.commentId ?? null,
+    handoffCommentId: latestReadyEvent?.commentId ?? null,
+    validCommentIds: allCommentIds,
+    linkedIssueNumbers,
+  });
 
   for (const ev of effective) {
     if (ev.tag === "QA_READY") {
@@ -557,17 +772,38 @@ export function resolveGitHubStatus(input: {
       holdWorkAcknowledged = false;
       state = { status: "QA 검증중", note: QA_PASS_NOTE, tag: ev.tag, commentId: ev.commentId, at: ev.at };
     } else if (ev.tag === "FINAL_APPROVED") {
-      if (activePass && !holdActive && hasConcreteEvidence(ev.body, head, "approval")) {
+      // Strict chain order: latest valid [QA_READY] < [QA_PASS] < this [FINAL_APPROVED], and the
+      // approval comment must carry concrete evidence actually linked to this item.
+      const chainOrdered =
+        !!latestReadyEvent &&
+        effectiveEventOrder(latestReadyEvent, ev) < 0 &&
+        !!activePass &&
+        effectiveEventOrder(activePass, ev) < 0 &&
+        effectiveEventOrder(latestReadyEvent, activePass) < 0;
+      if (activePass && !holdActive && chainOrdered && hasConcreteEvidence(ev.body, head, "approval", evidenceContext(activePass))) {
         finalApproved = ev;
+        // A newer final approval restarts the completion wait (completion must come AFTER it).
+        completion = null;
       } else {
-        // Missing valid [QA_PASS] chain or missing concrete approval evidence: never promotes.
+        // Missing valid [QA_PASS] chain, out-of-order, or missing concrete approval evidence:
+        // never promotes.
         ignoredUnverifiedApprovalMarkers++;
       }
     } else if (ev.tag === "WORK_COMPLETED") {
-      if (activePass && !holdActive && hasConcreteEvidence(ev.body, head, "completion")) {
+      // Strict chain order: [QA_PASS] < [FINAL_APPROVED] < this [WORK_COMPLETED]. A completion
+      // that appears before the final approval (or before QA_PASS) never satisfies the chain.
+      const chainOrdered =
+        !!latestReadyEvent &&
+        !!activePass &&
+        !!finalApproved &&
+        effectiveEventOrder(latestReadyEvent, activePass) < 0 &&
+        effectiveEventOrder(activePass, finalApproved) < 0 &&
+        effectiveEventOrder(finalApproved, ev) < 0;
+      if (activePass && finalApproved && !holdActive && chainOrdered && hasConcreteEvidence(ev.body, head, "completion", evidenceContext(activePass))) {
         completion = ev;
       } else {
-        // Missing valid [QA_PASS] chain or missing concrete completion evidence: never promotes.
+        // Missing valid [QA_PASS] chain, completion before approval, or missing concrete
+        // completion evidence: never promotes.
         ignoredUnverifiedCompletionMarkers++;
       }
     } else {
@@ -598,14 +834,19 @@ export function resolveGitHubStatus(input: {
     !!completion &&
     !!head &&
     !!businessId &&
+    !!latestReadyEvent &&
+    // Strict monotonic order: latest QA_READY < QA_PASS < FINAL_APPROVED < WORK_COMPLETED.
+    effectiveEventOrder(latestReadyEvent, activePass) < 0 &&
+    effectiveEventOrder(activePass, finalApproved) < 0 &&
+    effectiveEventOrder(finalApproved, completion) < 0 &&
     activePass.sha === head &&
     finalApproved.sha === head &&
     completion.sha === head &&
     activePass.businessId === businessId &&
     finalApproved.businessId === businessId &&
     completion.businessId === businessId &&
-    hasConcreteEvidence(finalApproved.body, head, "approval") &&
-    hasConcreteEvidence(completion.body, head, "completion") &&
+    hasConcreteEvidence(finalApproved.body, head, "approval", evidenceContext(activePass)) &&
+    hasConcreteEvidence(completion.body, head, "completion", evidenceContext(activePass)) &&
     !!last &&
     (last.tag === "FINAL_APPROVED" || last.tag === "WORK_COMPLETED") &&
     last.sha === head;
@@ -1120,7 +1361,8 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
         const isPull = !!(issue.pull_request || headByNumber.has(issue.number));
         const pullInfo = headByNumber.get(issue.number);
         const headSha = isPull ? pullInfo?.sha ?? null : null;
-        const resolved = resolveGitHubStatus({ repo, headSha, body: issue.body, comments });
+        const linkedIssueNumbers = extractLinkedIssueNumbers(issue.body);
+        const resolved = resolveGitHubStatus({ repo, number: issue.number, linkedIssueNumbers, headSha, body: issue.body, comments });
         if (!resolved) {
           skippedUnmarked++;
           continue;
@@ -1187,7 +1429,7 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
         const headSha = typeof pr.head?.sha === "string" && /^[0-9a-f]{40}$/i.test(pr.head.sha) ? pr.head.sha.toLowerCase() : null;
         if (!headSha) continue;
         const comments = await fetchSinglePageComments(repo, pr.number);
-        const resolved = resolveGitHubStatus({ repo, headSha, body: pr.body, comments });
+        const resolved = resolveGitHubStatus({ repo, number: pr.number, linkedIssueNumbers: extractLinkedIssueNumbers(pr.body), headSha, body: pr.body, comments });
         if (!resolved || resolved.status !== "완료") continue;
         const latest = comments.length ? comments[comments.length - 1] : null;
         const key = `${repo}#${pr.number}`;
