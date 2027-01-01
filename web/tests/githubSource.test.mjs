@@ -27,6 +27,7 @@ import {
   isTrustedAuthor,
   extractHandoffCommentIds,
   extractLinkedIssueNumbers,
+  hasConcreteEvidence,
 } from "../.test-build/githubSource.js";
 import {
   REPORT_STATUS_META,
@@ -165,7 +166,16 @@ test("all explicit markers map to the standard 5 statuses (QA_PASS stays QA 검�
   const hold = withHead("QA_HOLD");
   assert.equal(hold.status, "HOLD");
 
-  const pass = withHead("QA_PASS");
+  // QA_PASS keeps the QA 검증중 status with the QA PASS note, but only through an explicit
+  // handoff comment ID matching a trusted QA_READY on the same HEAD + 업무 ID.
+  const pass = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_A,
+    comments: [
+      ghComment(11, `[QA_READY]\nHEAD: ${SHA_A}\n업무 ID: T-1`, "2027-01-01T00:01:00Z"),
+      ghComment(12, `[QA_PASS]\nHEAD: ${SHA_A}\n업무 ID: T-1\n인계 GitHub 댓글 ID: 11`, "2027-01-01T00:02:00Z"),
+    ],
+  });
   assert.equal(pass.status, "QA 검증중", "QA_PASS must never become 완료 or 대표 승인 대기 aggregation");
   assert.equal(pass.note, QA_PASS_NOTE);
   assert.equal(pass.note, "QA PASS (최종 승인 대기)");
@@ -269,29 +279,32 @@ test("plain comments, closed state or merge alone never infer PASS or 완료", (
   assert.equal(noHead, null);
 });
 
-test("완료 requires explicit FINAL_APPROVED + WORK_COMPLETED on the same current HEAD and 업무 ID", () => {
+test("완료 requires the full trusted chain (QA_READY → QA_PASS handoff → FINAL_APPROVED evidence → WORK_COMPLETED evidence) on the same current HEAD and 업무 ID", () => {
+  const APPROVAL_URL = `https://github.com/${REPO}/pull/9#issuecomment-13`;
+  const COMPLETION_URL = `https://github.com/${REPO}/pull/9#issuecomment-14`;
   const complete = resolveGitHubStatus({
     repo: REPO,
     headSha: SHA_B,
     body: "업무 ID: T-9",
     comments: [
-      ghComment(1, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:01:00Z"),
-      ghComment(2, `[QA_PASS]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:02:00Z"),
-      ghComment(3, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:03:00Z"),
-      ghComment(4, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:04:00Z"),
+      ghComment(11, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:01:00Z"),
+      ghComment(12, `[QA_PASS]\n업무 ID: T-9\nHEAD: ${SHA_B}\n인계 GitHub 댓글 ID: 11`, "2027-01-01T00:02:00Z"),
+      ghComment(13, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}\n승인: ${APPROVAL_URL}`, "2027-01-01T00:03:00Z"),
+      ghComment(14, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD: ${SHA_B}\n완료: ${COMPLETION_URL}`, "2027-01-01T00:04:00Z"),
     ],
   });
   assert.equal(complete.status, "완료");
   assert.equal(complete.marker, "WORK_COMPLETED");
 
-  // Final approval without completion evidence stays QA 검증중.
+  // Final approval (with evidence) without completion evidence stays QA 검증중.
   const onlyApproval = resolveGitHubStatus({
     repo: REPO,
     headSha: SHA_B,
     body: "업무 ID: T-9",
     comments: [
-      ghComment(1, `[QA_PASS]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:02:00Z"),
-      ghComment(2, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:03:00Z"),
+      ghComment(11, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:01:00Z"),
+      ghComment(12, `[QA_PASS]\n업무 ID: T-9\nHEAD: ${SHA_B}\n인계 GitHub 댓글 ID: 11`, "2027-01-01T00:02:00Z"),
+      ghComment(13, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}\n승인: ${APPROVAL_URL}`, "2027-01-01T00:03:00Z"),
     ],
   });
   assert.equal(onlyApproval.status, "QA 검증중");
@@ -304,12 +317,14 @@ test("완료 requires explicit FINAL_APPROVED + WORK_COMPLETED on the same curre
     headSha: SHA_B,
     body: "업무 ID: T-9",
     comments: [
-      ghComment(1, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
-      ghComment(2, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
-      ghComment(3, `[WORK_COMPLETED]\n업무 ID: T-OTHER\nHEAD: ${SHA_B}`),
+      ghComment(11, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:01:00Z"),
+      ghComment(12, `[QA_PASS]\n업무 ID: T-9\nHEAD: ${SHA_B}\n인계 GitHub 댓글 ID: 11`, "2027-01-01T00:02:00Z"),
+      ghComment(13, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}\n승인: ${APPROVAL_URL}`, "2027-01-01T00:03:00Z"),
+      ghComment(14, `[WORK_COMPLETED]\n업무 ID: T-OTHER\nHEAD: ${SHA_B}\n완료: ${COMPLETION_URL}`, "2027-01-01T00:04:00Z"),
     ],
   });
   assert.equal(mismatch.status, "QA 검증중");
+  assert.equal(mismatch.note, QA_PASS_NOTE);
 
   // Completion evidence on stale SHA → not 완료.
   const staleComplete = resolveGitHubStatus({
@@ -317,12 +332,15 @@ test("완료 requires explicit FINAL_APPROVED + WORK_COMPLETED on the same curre
     headSha: SHA_B,
     body: "업무 ID: T-9",
     comments: [
-      ghComment(1, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
-      ghComment(2, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_C}`),
-      ghComment(3, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD: ${SHA_C}`),
+      ghComment(11, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:01:00Z"),
+      ghComment(12, `[QA_PASS]\n업무 ID: T-9\nHEAD: ${SHA_B}\n인계 GitHub 댓글 ID: 11`, "2027-01-01T00:02:00Z"),
+      ghComment(13, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_C}\n승인: ${APPROVAL_URL}`, "2027-01-01T00:03:00Z"),
+      ghComment(14, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD: ${SHA_C}\n완료: ${COMPLETION_URL}`, "2027-01-01T00:04:00Z"),
     ],
   });
   assert.equal(staleComplete.status, "QA 검증중");
+  assert.equal(staleComplete.note, QA_PASS_NOTE);
+  assert.equal(staleComplete.staleShaMarkers, 2);
 
   // A newer QA_HOLD after completion starts a new round → HOLD.
   const reopened = resolveGitHubStatus({
@@ -330,10 +348,11 @@ test("완료 requires explicit FINAL_APPROVED + WORK_COMPLETED on the same curre
     headSha: SHA_B,
     body: "업무 ID: T-9",
     comments: [
-      ghComment(1, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
-      ghComment(2, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
-      ghComment(3, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
-      ghComment(4, `[QA_HOLD]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
+      ghComment(11, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:01:00Z"),
+      ghComment(12, `[QA_PASS]\n업무 ID: T-9\nHEAD: ${SHA_B}\n인계 GitHub 댓글 ID: 11`, "2027-01-01T00:02:00Z"),
+      ghComment(13, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}\n승인: ${APPROVAL_URL}`, "2027-01-01T00:03:00Z"),
+      ghComment(14, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD: ${SHA_B}\n완료: ${COMPLETION_URL}`, "2027-01-01T00:04:00Z"),
+      ghComment(15, `[QA_HOLD]\n업무 ID: T-9\nHEAD: ${SHA_B}\n인계 GitHub 댓글 ID: 11`, "2027-01-01T00:05:00Z"),
     ],
   });
   assert.equal(reopened.status, "HOLD");
@@ -550,7 +569,12 @@ test("task view converts to the existing Report shape with 5-status values only"
   const routes = baseRoutes({
     issues: [ghIssue(7, { title: "테스트 작업", pull_request: { url: "x" } })],
     pulls: [{ number: 7, draft: true, head: { sha: SHA_A } }],
-    comments: { 7: [ghComment(70, `[QA_PASS]\n업무 ID: T-VIEW\nHEAD: ${SHA_A}`)] },
+    comments: {
+      7: [
+        ghComment(69, `[QA_READY]\n업무 ID: T-VIEW\nHEAD: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+        ghComment(70, `[QA_PASS]\n업무 ID: T-VIEW\nHEAD: ${SHA_A}\n인계 GitHub 댓글 ID: 69`, "2027-01-01T00:02:00Z"),
+      ],
+    },
   });
   const res = await fetchGitHubTasks({ repos: [REPO], fetchImpl: makeFetch(routes), storage: memStorage(), now: () => 1000 });
   assert.equal(res.tasks.length, 1);
@@ -671,7 +695,7 @@ test("P1-2c: untrusted third-party FINAL_APPROVED + WORK_COMPLETED never marks �
     body: "업무 ID: T-9",
     comments: [
       ghComment(100, `[QA_READY]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
-      ghComment(101, `[QA_PASS]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:02:00Z"),
+      ghComment(101, `[QA_PASS]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
       ghComment(102, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:03:00Z", attacker, "NONE"),
       ghComment(103, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:04:00Z", attacker, "NONE"),
     ],
@@ -717,21 +741,38 @@ test("P1-2: handoff ID extractor accepts label formats and ignores UUID report I
   assert.deepEqual(extractHandoffCommentIds("인계 없음"), []);
 });
 
-test("P1-2: untrusted QA_HOLD/QA_PASS marker with a matching handoff ID is still ignored", () => {
+test("P1-2: untrusted QA_READY/QA_HOLD/QA_PASS markers are still ignored (a third party cannot become the handoff anchor)", () => {
   const attacker = { login: "mallory-qa" };
-  const resolved = resolveGitHubStatus({
+  // Untrusted QA_READY alone must not promote 진행중 → QA 검증중, nor anchor an untrusted QA_PASS.
+  const untrustedReadyOnly = resolveGitHubStatus({
     repo: REPO,
     headSha: SHA_A,
     body: "업무 ID: T-9",
     comments: [
+      ghComment(90, `[WORK_STARTED]\n업무 ID: T-9`, "2027-01-01T00:00:30Z"),
       ghComment(100, `[QA_READY]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z", attacker, "NONE"),
       ghComment(101, `[QA_PASS]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}\n인계 ID: 100`, "2027-01-01T00:02:00Z", attacker, "NONE"),
     ],
   });
-  // QA_READY is allowed from a developer agent, but the privileged QA_PASS is not.
-  assert.equal(resolved.status, "QA 검증중");
-  assert.equal(resolved.note, "");
-  assert.equal(resolved.ignoredUntrustedMarkers, 1);
+  assert.equal(untrustedReadyOnly.status, "진행중");
+  assert.equal(untrustedReadyOnly.markerCommentId, "90");
+  assert.equal(untrustedReadyOnly.ignoredUntrustedMarkers, 2);
+
+  // With a trusted QA_READY anchor present, an untrusted QA_PASS referencing it is still ignored.
+  const mixed = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_A,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(89, `[QA_READY]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:00:40Z"),
+      ghComment(100, `[QA_READY]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z", attacker, "NONE"),
+      ghComment(101, `[QA_PASS]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}\n인계 ID: 89`, "2027-01-01T00:02:00Z", attacker, "NONE"),
+    ],
+  });
+  assert.equal(mixed.status, "QA 검증중");
+  assert.equal(mixed.note, "");
+  assert.equal(mixed.markerCommentId, "89");
+  assert.equal(mixed.ignoredUntrustedMarkers, 2);
 });
 
 test("P1-3a: a late plain comment on parent issue #7 does not drop linked PR #8 HOLD or regress to 진행중", async () => {
@@ -815,9 +856,9 @@ test("P1-3b: closed/merged PR WITH trusted FINAL_APPROVED + WORK_COMPLETED is fe
       ],
       95: [
         ghComment(950, `[QA_READY]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}`, "2027-01-01T01:00:00Z"),
-        ghComment(951, `[QA_PASS]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}`, "2027-01-01T02:00:00Z"),
-        ghComment(952, `[FINAL_APPROVED]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}`, "2027-01-01T03:00:00Z"),
-        ghComment(953, `[WORK_COMPLETED]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}`, "2027-01-01T04:00:00Z"),
+        ghComment(951, `[QA_PASS]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}\n인계 GitHub 댓글 ID: 950`, "2027-01-01T02:00:00Z"),
+        ghComment(952, `[FINAL_APPROVED]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}\n승인: https://github.com/${REPO}/pull/95#issuecomment-951`, "2027-01-01T03:00:00Z"),
+        ghComment(953, `[WORK_COMPLETED]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}\n완료: https://github.com/${REPO}/pull/95#issuecomment-952`, "2027-01-01T04:00:00Z"),
       ],
     },
   });
@@ -850,6 +891,309 @@ test("P1-1: UI exposes exactly the 5 statuses and maps legacy '내 차례' rows 
   assert.equal(statusLabel("알 수 없음"), "알 수 없음");
   assert.equal(canSetReportStatus("owner", "내 차례"), false);
   assert.deepEqual([...REPORT_STATUS_META.map((m) => m.value)], ["대기", "진행중", "QA 검증중", "HOLD", "완료"]);
+});
+
+// ---------------------------------------------------------------------------
+// PR #8 QA comment 8276485016: 4 state-trust/transition defects
+// ---------------------------------------------------------------------------
+
+test("QA 8276485016 #1: [QA_PASS] without an explicit handoff comment ID never clears HOLD or sets QA PASS", () => {
+  const base = [
+    ghComment(100, `[QA_READY]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+    ghComment(101, `[QA_HOLD]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+  ];
+  // Same current HEAD + same 업무 ID, but NO handoff ID → ignored; HOLD must remain.
+  const untagged = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [...base, ghComment(102, `[QA_PASS]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:03:00Z")],
+  });
+  assert.equal(untagged.status, "HOLD");
+  assert.equal(untagged.marker, "QA_HOLD");
+  assert.equal(untagged.markerCommentId, "101");
+  assert.equal(untagged.note, "");
+  assert.equal(untagged.ignoredHandoffMarkers, 1);
+
+  // A UUID handoff report ID is not a comment ID → still ignored.
+  const uuidOnly = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [
+      ...base,
+      ghComment(104, `[QA_PASS]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n피클 인계 보고 ID: 34c3d2c0-9d04-4149-9fe9-5102fdaca0fc`, "2027-01-01T00:03:30Z"),
+    ],
+  });
+  assert.equal(uuidOnly.status, "HOLD");
+  assert.equal(uuidOnly.ignoredHandoffMarkers, 1);
+
+  // An untagged [QA_PASS] with no [QA_READY] at all is never a standalone PASS.
+  const alone = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [ghComment(103, `[QA_PASS]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:03:00Z")],
+  });
+  assert.equal(alone, null);
+
+  // Control: the same QA_PASS with the explicit matching handoff ID applies to the QA PASS note.
+  const tagged = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [
+      ...base,
+      ghComment(105, `[QA_PASS]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100\n인계 URL: https://github.com/Tomi-Peter/ai-office/pull/8#issuecomment-100`, "2027-01-01T00:04:00Z"),
+    ],
+  });
+  assert.equal(tagged.status, "QA 검증중");
+  assert.equal(tagged.note, QA_PASS_NOTE);
+  assert.equal(tagged.markerCommentId, "105");
+  assert.equal(tagged.ignoredHandoffMarkers, 0);
+});
+
+test("QA 8276485016 #2: untrusted third-party [QA_READY] never overwrites HOLD or becomes the handoff anchor", () => {
+  const attacker = { login: "mallory-qa" };
+  const resolved = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_HOLD]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+      // Same HEAD + same 업무 ID, but third-party author → ignored, HOLD stays.
+      ghComment(102, `[QA_READY]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:03:00Z", attacker, "NONE"),
+      // Even a trusted QA_PASS pointing at the untrusted QA_READY (102) is ignored because the
+      // latest valid trusted QA_READY is still 100.
+      ghComment(103, `[QA_PASS]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 102`, "2027-01-01T00:04:00Z"),
+    ],
+  });
+  assert.equal(resolved.status, "HOLD");
+  assert.equal(resolved.marker, "QA_HOLD");
+  assert.equal(resolved.markerCommentId, "101");
+  assert.equal(resolved.ignoredUntrustedMarkers, 1);
+  assert.equal(resolved.ignoredHandoffMarkers, 1);
+
+  // Without a prior HOLD, an untrusted QA_READY cannot promote 진행중 → QA 검증중 either.
+  const noHold = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [
+      ghComment(100, `[WORK_STARTED]\n업무 ID: T-8`, "2027-01-01T00:01:00Z"),
+      ghComment(102, `[QA_READY]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:02:00Z", attacker, "NONE"),
+    ],
+  });
+  assert.equal(noHold.status, "진행중");
+  assert.equal(noHold.ignoredUntrustedMarkers, 1);
+});
+
+test("QA 8276485016 #3: bare [FINAL_APPROVED] + [WORK_COMPLETED] (even owner) never promote HOLD → 완료; only the full evidence chain does", () => {
+  const APPROVAL = `https://github.com/Tomi-Peter/ai-office/pull/8#issuecomment-201`;
+  const COMPLETION = `https://github.com/Tomi-Peter/ai-office/pull/8#issuecomment-202`;
+
+  // Exact reproduction: active HOLD + bare owner FINAL_APPROVED/WORK_COMPLETED (same HEAD + 업무 ID,
+  // no prior QA_PASS, no evidence links) → stays HOLD; both are counted as ignored/unverified.
+  const bareOnHold = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_HOLD]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+      ghComment(102, `[FINAL_APPROVED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:03:00Z"),
+      ghComment(103, `[WORK_COMPLETED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:04:00Z"),
+    ],
+  });
+  assert.equal(bareOnHold.status, "HOLD");
+  assert.equal(bareOnHold.marker, "QA_HOLD");
+  assert.equal(bareOnHold.ignoredUnverifiedApprovalMarkers, 1);
+  assert.equal(bareOnHold.ignoredUnverifiedCompletionMarkers, 1);
+
+  // Evidence links present but NO valid QA_PASS chain → not 완료 (stays QA_READY state).
+  const noPass = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(102, `[FINAL_APPROVED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n승인: ${APPROVAL}`, "2027-01-01T00:03:00Z"),
+      ghComment(103, `[WORK_COMPLETED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n완료: ${COMPLETION}`, "2027-01-01T00:04:00Z"),
+    ],
+  });
+  assert.equal(noPass.status, "QA 검증중");
+  assert.equal(noPass.note, "");
+  assert.equal(noPass.ignoredUnverifiedApprovalMarkers, 1);
+  assert.equal(noPass.ignoredUnverifiedCompletionMarkers, 1);
+
+  // Valid QA_PASS (matching handoff) but bare FINAL_APPROVED/WORK_COMPLETED without evidence →
+  // stays QA PASS (최종 승인 대기), never 완료.
+  const noEvidence = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_PASS]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+      ghComment(102, `[FINAL_APPROVED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:03:00Z"),
+      ghComment(103, `[WORK_COMPLETED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:04:00Z"),
+    ],
+  });
+  assert.equal(noEvidence.status, "QA 검증중");
+  assert.equal(noEvidence.note, QA_PASS_NOTE);
+  assert.equal(noEvidence.ignoredUnverifiedApprovalMarkers, 1);
+  assert.equal(noEvidence.ignoredUnverifiedCompletionMarkers, 1);
+
+  // Approval has evidence but WORK_COMPLETED lacks concrete completion evidence → not 완료.
+  const noCompletionEvidence = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_PASS]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+      ghComment(102, `[FINAL_APPROVED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n승인: ${APPROVAL}`, "2027-01-01T00:03:00Z"),
+      ghComment(103, `[WORK_COMPLETED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:04:00Z"),
+    ],
+  });
+  assert.equal(noCompletionEvidence.status, "QA 검증중");
+  assert.equal(noCompletionEvidence.note, QA_PASS_NOTE);
+  assert.equal(noCompletionEvidence.ignoredUnverifiedCompletionMarkers, 1);
+
+  // Full valid chain (trusted QA_READY → QA_PASS with matching handoff → FINAL_APPROVED with
+  // evidence URL → WORK_COMPLETED with evidence URL) → 완료.
+  const full = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_PASS]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+      ghComment(102, `[FINAL_APPROVED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n승인: ${APPROVAL}`, "2027-01-01T00:03:00Z"),
+      ghComment(103, `[WORK_COMPLETED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n완료: ${COMPLETION}`, "2027-01-01T00:04:00Z"),
+    ],
+  });
+  assert.equal(full.status, "완료");
+  assert.equal(full.marker, "WORK_COMPLETED");
+  assert.equal(full.businessId, "T-8");
+
+  // A later valid QA_HOLD in the same round blocks the completed chain → HOLD.
+  const holdAfterPass = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: SHA_A,
+    body: "업무 ID: T-8",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_PASS]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+      ghComment(102, `[FINAL_APPROVED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n승인: ${APPROVAL}`, "2027-01-01T00:03:00Z"),
+      ghComment(103, `[WORK_COMPLETED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n완료: ${COMPLETION}`, "2027-01-01T00:04:00Z"),
+      ghComment(104, `[QA_HOLD]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:05:00Z"),
+    ],
+  });
+  assert.equal(holdAfterPass.status, "HOLD");
+  assert.equal(holdAfterPass.markerCommentId, "104");
+
+  // Evidence helper: the marker's own HEAD SHA alone is never evidence; an extra merge commit
+  // SHA / release tag is.
+  assert.equal(hasConcreteEvidence(`[FINAL_APPROVED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, SHA_A, "approval"), false);
+  assert.equal(hasConcreteEvidence(`[WORK_COMPLETED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}`, SHA_A, "completion"), false);
+  assert.equal(hasConcreteEvidence(`[FINAL_APPROVED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\nPR #8 승인`, SHA_A, "approval"), true);
+  assert.equal(hasConcreteEvidence(`[WORK_COMPLETED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n머지 커밋: ${SHA_B}`, SHA_A, "completion"), true);
+  assert.equal(hasConcreteEvidence(`[WORK_COMPLETED]\n업무 ID: T-8\nHEAD SHA: ${SHA_A}\n릴리스: https://github.com/${REPO}/releases/tag/v1.0.0`, SHA_A, "completion"), true);
+});
+
+test("QA 8276485016 #4: exact real PR #8 sequence stays HOLD after [WORK_STARTED]; only a newer trusted [QA_READY] reopens QA 검증중", () => {
+  const BID = "AI-OFFICE-GITHUB-SOURCE-20270101";
+  const OLD_HEAD = "e2da8a3cc1eff455c77b399c618ada2f389f617c";
+  const seq = [
+    ghComment(
+      8276112223,
+      `[QA_READY]\n업무 ID: ${BID}\n대상 PR: https://github.com/Tomi-Peter/ai-office/pull/8 (Draft · OPEN)\nHEAD SHA: ${OLD_HEAD}`,
+      "2027-01-01T07:37:41Z",
+    ),
+    ghComment(
+      8276184901,
+      `[QA_HOLD]\n업무 ID: ${BID}\nHEAD SHA: ${OLD_HEAD}\n인계 GitHub 댓글 ID: 8276112223\n인계 URL: https://github.com/Tomi-Peter/ai-office/pull/8#issuecomment-8276112223`,
+      "2027-01-01T07:41:49Z",
+    ),
+    ghComment(
+      8276217080,
+      `[WORK_STARTED]\n업무 ID: ${BID}\n대상 QA 코멘트: https://github.com/Tomi-Peter/ai-office/pull/8#issuecomment-8276184901\n\`QA_HOLD\` (\`8276184901\`) 수신 확인했습니다.`,
+      "2027-01-01T07:43:55Z",
+    ),
+  ];
+  const held = resolveGitHubStatus({ repo: REPO2, headSha: OLD_HEAD, body: `업무 ID: ${BID}`, comments: seq });
+  assert.equal(held.status, "HOLD");
+  assert.equal(held.marker, "QA_HOLD");
+  assert.equal(held.markerCommentId, "8276184901");
+  assert.equal(held.holdSuppressedMarkers, 1);
+  assert.ok(held.note.includes("작업 수신"));
+  assert.ok(held.note.includes("HOLD 유지"));
+
+  // Repeated acknowledgements still cannot regress HOLD.
+  const heldAgain = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: OLD_HEAD,
+    body: `업무 ID: ${BID}`,
+    comments: [...seq, ghComment(8276217081, `[WORK_STARTED]\n업무 ID: ${BID}\n재확인`, "2027-01-01T07:44:00Z")],
+  });
+  assert.equal(heldAgain.status, "HOLD");
+  assert.equal(heldAgain.holdSuppressedMarkers, 2);
+
+  // An untrusted newer QA_READY still does not release HOLD.
+  const untrustedNewer = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: OLD_HEAD,
+    body: `업무 ID: ${BID}`,
+    comments: [...seq, ghComment(8276436822, `[QA_READY]\n업무 ID: ${BID}\nHEAD SHA: ${OLD_HEAD}`, "2027-01-01T07:50:00Z", { login: "mallory-qa" }, "NONE")],
+  });
+  assert.equal(untrustedNewer.status, "HOLD");
+  assert.equal(untrustedNewer.ignoredUntrustedMarkers, 1);
+
+  // Only a newer trusted QA_READY reopens QA 검증중.
+  const reopened = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: OLD_HEAD,
+    body: `업무 ID: ${BID}`,
+    comments: [
+      ...seq,
+      ghComment(
+        8276436821,
+        `[QA_READY]\n업무 ID: ${BID}\n새 HEAD SHA: ${OLD_HEAD}\n보완 대상 QA 코멘트: https://github.com/Tomi-Peter/ai-office/pull/8#issuecomment-8276184901`,
+        "2027-01-01T07:55:08Z",
+      ),
+    ],
+  });
+  assert.equal(reopened.status, "QA 검증중");
+  assert.equal(reopened.marker, "QA_READY");
+  assert.equal(reopened.markerCommentId, "8276436821");
+  assert.equal(reopened.note, "");
+
+  // Then a new QA_HOLD referencing the newer handoff applies again, and a later WORK_STARTED
+  // again stays HOLD (the exact PR #8 sequence repeats on the next round).
+  const reheld = resolveGitHubStatus({
+    repo: REPO2,
+    headSha: OLD_HEAD,
+    body: `업무 ID: ${BID}`,
+    comments: [
+      ...seq,
+      ghComment(
+        8276436821,
+        `[QA_READY]\n업무 ID: ${BID}\n새 HEAD SHA: ${OLD_HEAD}\n보완 대상 QA 코멘트: https://github.com/Tomi-Peter/ai-office/pull/8#issuecomment-8276184901`,
+        "2027-01-01T07:55:08Z",
+      ),
+      ghComment(
+        8276485016,
+        `[QA_HOLD]\n업무 ID: ${BID}\nHEAD SHA: ${OLD_HEAD}\n인계 GitHub 댓글 ID: 8276436821\n인계 URL: https://github.com/Tomi-Peter/ai-office/pull/8#issuecomment-8276436821`,
+        "2027-01-01T07:57:34Z",
+      ),
+      ghComment(8276485099, `[WORK_STARTED]\n업무 ID: ${BID}\n수신 확인`, "2027-01-01T07:58:00Z"),
+    ],
+  });
+  assert.equal(reheld.status, "HOLD");
+  assert.equal(reheld.markerCommentId, "8276485016");
+  assert.equal(reheld.holdSuppressedMarkers, 2);
 });
 
 // ---------------------------------------------------------------------------

@@ -14,13 +14,23 @@
 // - Marker trust (QA PR #8 P1 fix):
 //   * Every marker carrying an 업무 ID must equal the item's exact 업무 ID. Privileged verdicts
 //     and approvals must include that exact 업무 ID; a mismatched or ambiguous marker is ignored.
-//   * [QA_PASS]/[QA_HOLD] that reference a handoff comment ID must match the item's latest
-//     valid [QA_READY] comment ID; a mismatch (e.g. 인계 ID 999) is ignored.
-//   * Privileged transitions [QA_PASS], [QA_HOLD], [OWNER_APPROVED], [FINAL_APPROVED],
-//     [WORK_COMPLETED] are accepted ONLY from the repository owner
-//     (user.login.toLowerCase() === repoOwner.toLowerCase() OR author_association === 'OWNER').
-//     Any other author (NONE/CONTRIBUTOR/MEMBER/COLLABORATOR/FIRST_* etc.) or missing author
-//     is rejected: an untrusted author can never promote an item to PASS/OWNER_APPROVED/완료.
+//   * [QA_PASS] NEVER promotes without an explicit handoff comment ID that matches the item's
+//     latest valid trusted [QA_READY] comment ID (same 업무 ID + current HEAD SHA). A missing
+//     or mismatched handoff ID (e.g. 인계 ID 999) is ignored and never clears HOLD / sets PASS.
+//   * [QA_PASS], [QA_HOLD], [QA_READY], [OWNER_APPROVED], [FINAL_APPROVED] and [WORK_COMPLETED]
+//     are accepted ONLY from the repository owner (user.login.toLowerCase() === repoOwner
+//     .toLowerCase() OR author_association === 'OWNER'). Any other author (NONE/CONTRIBUTOR/
+//     MEMBER/COLLABORATOR/FIRST_* etc.) or missing author is rejected: an untrusted author can
+//     never overwrite HOLD, become the handoff anchor, or promote to PASS/OWNER_APPROVED/완료.
+//   * [QA_HOLD] is sticky on the current HEAD: a later [WORK_STARTED] / [WORK_REQUEST] /
+//     [OWNER_APPROVED] acknowledgement cannot regress HOLD → 진행중/대기. Only a newer valid
+//     trusted [QA_READY] (or a valid [QA_PASS] with matching handoff) starts a new round.
+//   * 완료 requires the complete trusted chain on the same 업무 ID + current HEAD SHA:
+//     [QA_READY] → [QA_PASS] (matching handoff ID, not superseded by a later [QA_HOLD]) →
+//     [FINAL_APPROVED] with concrete approval/reference evidence (GitHub URL, #issuecomment-N,
+//     PR/issue ref, approval ID) → [WORK_COMPLETED] with concrete completion evidence (GitHub
+//     URL, merge/commit SHA, release URL, PR/issue ref). Bare markers never promote, and an
+//     active HOLD blocks completion; ignored/unverified markers are counted and shown in detail.
 //   * Linked issue/PR entries sharing an 업무 ID (or an explicit issue ref from the PR body) merge
 //     by valid explicit marker timestamp/priority — never by raw updated_at of plain comments.
 //   * Closed PRs are queried with a bounded state=closed single page solely to surface PRs that
@@ -246,12 +256,16 @@ export type ResolvedGitHubStatus = {
   ignoredUntrustedMarkers: number;
   ignoredBusinessIdMarkers: number;
   ignoredHandoffMarkers: number;
+  ignoredUnverifiedApprovalMarkers: number;
+  ignoredUnverifiedCompletionMarkers: number;
+  holdSuppressedMarkers: number;
   pendingFinalApproval: boolean;
 };
 
-// Privileged transitions require a trusted author AND (when the item declares an 업무 ID)
-// an explicit matching 업무 ID. QA_READY / WORK_STARTED / WORK_REQUEST may be posted by a
-// developer agent account, so they are not gated on repo-owner authorship.
+// Privileged verdicts/approvals require a trusted author AND (when the item declares an 업무 ID)
+// an explicit matching 업무 ID. [QA_READY] also requires a trusted author (a third-party
+// [QA_READY] must not overwrite HOLD or become the handoff anchor); [WORK_STARTED] / [WORK_REQUEST]
+// remain ungated but can never clear an active HOLD.
 const PRIVILEGED_AUTHOR_MARKERS: ReadonlySet<GitHubMarkerTag> = new Set<GitHubMarkerTag>([
   "QA_PASS",
   "QA_HOLD",
@@ -259,6 +273,17 @@ const PRIVILEGED_AUTHOR_MARKERS: ReadonlySet<GitHubMarkerTag> = new Set<GitHubMa
   "FINAL_APPROVED",
   "WORK_COMPLETED",
 ]);
+
+const TRUSTED_AUTHOR_MARKERS: ReadonlySet<GitHubMarkerTag> = new Set<GitHubMarkerTag>([
+  "QA_READY",
+  "QA_PASS",
+  "QA_HOLD",
+  "OWNER_APPROVED",
+  "FINAL_APPROVED",
+  "WORK_COMPLETED",
+]);
+
+const HOLD_WORK_ACK_NOTE = "작업 수신·보완 진행 중 — 새 [QA_READY] 재검증 대기 (HOLD 유지)";
 
 /**
  * Author trust rule for privileged transitions: the comment author must be the repo owner,
@@ -293,6 +318,44 @@ export function extractHandoffCommentIds(text: unknown): string[] {
     while ((m = re.exec(text))) ids.add(m[1]);
   }
   return Array.from(ids);
+}
+
+const GITHUB_EVIDENCE_URL_RE = /https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:[/#?][^\s)\]>"'`]*)?/i;
+const ISSUE_COMMENT_REF_RE = /#issuecomment-\d+\b/i;
+const PR_ISSUE_REF_RE = /(?:^|[\s(,·:])(?:PR|MR|pull(?:\s*request)?|issue|이슈)\s*[:#]?\s*(?:https?:\/\/\S+|#?\d+)\b/i;
+const HASH_NUMBER_REF_RE = /(?:^|[\s(,·:])#\d{1,7}\b/;
+const APPROVAL_ID_RE = /(?:승인\s*(?:ID|번호|참조|근거|문서)|approval\s*(?:id|ref|reference))\s*[:：#=]/i;
+const RELEASE_REF_RE = /(?:릴리스|release|배포)\s*(?:URL|url|링크|주소|태그|tag|버전|version)?\s*[:：=]?\s*(?:https?:\/\/\S+|v?\d+\.\d+(?:\.\d+)?)/i;
+const COMMIT_SHA_LABEL_RE = /(?:merge\s*commit|merge|병합\s*커밋|머지\s*커밋|병합|머지|commit|커밋|revision|리비전)\s*(?:sha|SHA|해시)?\s*[:：#=]\s*[`*]?[0-9a-f]{7,40}\b/i;
+
+/** Removes the marker's own HEAD SHA declaration so it is never mistaken for evidence. */
+function stripHeadShaDeclarations(text: string): string {
+  return text
+    .replace(/(?:새|현재|기준|검증\s*대상)?\s*HEAD(?:\s*SHA)?\s*[:：]\s*[`*]?[0-9a-f]{7,40}\b/gi, " ")
+    .replace(/검증\s*대상\s*[:：]\s*[`*]?[0-9a-f]{7,40}\b/gi, " ");
+}
+
+/**
+ * Concrete evidence required beyond a bare marker + 업무 ID + HEAD SHA.
+ * - approval (FINAL_APPROVED): GitHub URL, #issuecomment-N, PR/issue reference or approval ID.
+ * - completion (WORK_COMPLETED): the above plus merge/commit SHA, release URL/tag or an extra
+ *   commit SHA different from the current HEAD SHA.
+ */
+export function hasConcreteEvidence(body: unknown, headSha: string | null, kind: "approval" | "completion"): boolean {
+  if (typeof body !== "string") return false;
+  const text = stripHeadShaDeclarations(body);
+  if (GITHUB_EVIDENCE_URL_RE.test(text)) return true;
+  if (ISSUE_COMMENT_REF_RE.test(text)) return true;
+  if (PR_ISSUE_REF_RE.test(text)) return true;
+  if (HASH_NUMBER_REF_RE.test(text)) return true;
+  if (APPROVAL_ID_RE.test(text)) return true;
+  if (kind === "completion") {
+    if (RELEASE_REF_RE.test(text)) return true;
+    if (COMMIT_SHA_LABEL_RE.test(text)) return true;
+    const shas = text.match(/\b[0-9a-f]{40}\b/gi) ?? [];
+    if (shas.some((s) => s.toLowerCase() !== (headSha ?? "").toLowerCase())) return true;
+  }
+  return false;
 }
 
 function commentTime(c: GitHubCommentInput): number {
@@ -391,7 +454,9 @@ export function resolveGitHubStatus(input: {
       ignoredNoticeMarkers++;
       continue;
     }
-    if (PRIVILEGED_AUTHOR_MARKERS.has(marker.tag) && !isTrustedAuthor(c, repo)) {
+    if (TRUSTED_AUTHOR_MARKERS.has(marker.tag) && !isTrustedAuthor(c, repo)) {
+      // Includes [QA_READY]: an untrusted third party can neither overwrite HOLD → QA 검증중
+      // nor become the handoff anchor that a later [QA_PASS]/[QA_HOLD] points at.
       ignoredUntrustedMarkers++;
       continue;
     }
@@ -420,15 +485,22 @@ export function resolveGitHubStatus(input: {
         continue;
       }
     }
-    if (marker.tag === "QA_PASS" || marker.tag === "QA_HOLD") {
-      // When the verdict references a handoff comment ID it must point at the newest valid
-      // [QA_READY] comment of this item (current HEAD + same 업무 ID), otherwise ignore it.
+    if (marker.tag === "QA_PASS") {
+      // Never promote to QA PASS without an explicit handoff comment ID that matches the latest
+      // valid trusted [QA_READY] comment of this item (current HEAD + same 업무 ID). A missing
+      // or mismatched handoff ID is ignored: an untagged [QA_PASS] never clears HOLD or sets PASS.
       const handoffIds = extractHandoffCommentIds(body);
-      if (handoffIds.length > 0) {
-        if (!latestReadyId || handoffIds.some((id) => id !== latestReadyId)) {
-          ignoredHandoffMarkers++;
-          continue;
-        }
+      if (handoffIds.length === 0 || !latestReadyId || handoffIds.some((id) => id !== latestReadyId)) {
+        ignoredHandoffMarkers++;
+        continue;
+      }
+    } else if (marker.tag === "QA_HOLD") {
+      // Handoff ID is optional on QA_HOLD, but when present it must point at the latest valid
+      // trusted [QA_READY] comment of this item.
+      const handoffIds = extractHandoffCommentIds(body);
+      if (handoffIds.length > 0 && (!latestReadyId || handoffIds.some((id) => id !== latestReadyId))) {
+        ignoredHandoffMarkers++;
+        continue;
       }
     }
     const commentId = c.id === undefined || c.id === null ? null : String(c.id);
@@ -445,44 +517,100 @@ export function resolveGitHubStatus(input: {
 
   type StateEvent = { status: GitHubStatus; note: string; tag: GitHubMarkerTag; commentId: string | null; at: string | null };
   let state: StateEvent | null = null;
-  let finalApproval: EffectiveEvent | null = null;
+  let activePass: EffectiveEvent | null = null;
+  let holdEvent: EffectiveEvent | null = null;
+  let holdActive = false;
+  let holdWorkAcknowledged = false;
+  let finalApproved: EffectiveEvent | null = null;
   let completion: EffectiveEvent | null = null;
   let last: EffectiveEvent | null = null;
+  let ignoredUnverifiedApprovalMarkers = 0;
+  let ignoredUnverifiedCompletionMarkers = 0;
+  let holdSuppressedMarkers = 0;
 
   for (const ev of effective) {
-    const mapped = MARKER_STATUS[ev.tag];
-    if (mapped) {
-      state = {
-        status: mapped,
-        note: ev.tag === "QA_PASS" ? QA_PASS_NOTE : "",
-        tag: ev.tag,
-        commentId: ev.commentId,
-        at: ev.at,
-      };
-      finalApproval = null;
+    if (ev.tag === "QA_READY") {
+      // A new valid trusted [QA_READY] starts a fresh re-verification round: it releases an
+      // active HOLD and invalidates any earlier QA_PASS/final chain.
+      activePass = null;
+      finalApproved = null;
       completion = null;
+      holdEvent = null;
+      holdActive = false;
+      holdWorkAcknowledged = false;
+      state = { status: "QA 검증중", note: "", tag: ev.tag, commentId: ev.commentId, at: ev.at };
+    } else if (ev.tag === "QA_HOLD") {
+      activePass = null;
+      finalApproved = null;
+      completion = null;
+      holdEvent = ev;
+      holdActive = true;
+      holdWorkAcknowledged = false;
+      state = { status: "HOLD", note: "", tag: ev.tag, commentId: ev.commentId, at: ev.at };
+    } else if (ev.tag === "QA_PASS") {
+      // Phase A guarantees an explicit matching handoff ID to the latest trusted [QA_READY].
+      activePass = ev;
+      finalApproved = null;
+      completion = null;
+      holdEvent = null;
+      holdActive = false;
+      holdWorkAcknowledged = false;
+      state = { status: "QA 검증중", note: QA_PASS_NOTE, tag: ev.tag, commentId: ev.commentId, at: ev.at };
     } else if (ev.tag === "FINAL_APPROVED") {
-      finalApproval = ev;
+      if (activePass && !holdActive && hasConcreteEvidence(ev.body, head, "approval")) {
+        finalApproved = ev;
+      } else {
+        // Missing valid [QA_PASS] chain or missing concrete approval evidence: never promotes.
+        ignoredUnverifiedApprovalMarkers++;
+      }
     } else if (ev.tag === "WORK_COMPLETED") {
-      completion = ev;
+      if (activePass && !holdActive && hasConcreteEvidence(ev.body, head, "completion")) {
+        completion = ev;
+      } else {
+        // Missing valid [QA_PASS] chain or missing concrete completion evidence: never promotes.
+        ignoredUnverifiedCompletionMarkers++;
+      }
+    } else {
+      const mapped = MARKER_STATUS[ev.tag];
+      if (mapped) {
+        if (holdActive) {
+          // Sticky HOLD: an acknowledgement/fix-in-progress [WORK_STARTED] (or a pre-QA marker)
+          // never regresses HOLD → 진행중/대기. Only a newer trusted [QA_READY] or a valid
+          // [QA_PASS] chain starts a new round.
+          holdSuppressedMarkers++;
+          if (ev.tag === "WORK_STARTED") holdWorkAcknowledged = true;
+        } else {
+          state = { status: mapped, note: "", tag: ev.tag, commentId: ev.commentId, at: ev.at };
+          activePass = null;
+          finalApproved = null;
+          completion = null;
+        }
+      }
     }
     last = ev;
   }
 
   const completionValid =
-    !!finalApproval &&
+    !!activePass &&
+    !holdActive &&
+    !holdEvent &&
+    !!finalApproved &&
     !!completion &&
     !!head &&
     !!businessId &&
-    finalApproval.sha === head &&
+    activePass.sha === head &&
+    finalApproved.sha === head &&
     completion.sha === head &&
-    finalApproval.businessId === businessId &&
+    activePass.businessId === businessId &&
+    finalApproved.businessId === businessId &&
     completion.businessId === businessId &&
+    hasConcreteEvidence(finalApproved.body, head, "approval") &&
+    hasConcreteEvidence(completion.body, head, "completion") &&
     !!last &&
     (last.tag === "FINAL_APPROVED" || last.tag === "WORK_COMPLETED") &&
     last.sha === head;
 
-  if (completionValid && finalApproval && completion && last) {
+  if (completionValid && finalApproved && completion && last) {
     return {
       status: "완료",
       note: "",
@@ -497,6 +625,9 @@ export function resolveGitHubStatus(input: {
       ignoredUntrustedMarkers,
       ignoredBusinessIdMarkers,
       ignoredHandoffMarkers,
+      ignoredUnverifiedApprovalMarkers,
+      ignoredUnverifiedCompletionMarkers,
+      holdSuppressedMarkers,
       pendingFinalApproval: false,
     };
   }
@@ -505,7 +636,7 @@ export function resolveGitHubStatus(input: {
 
   return {
     status: state.status,
-    note: state.note,
+    note: state.status === "HOLD" && holdWorkAcknowledged ? HOLD_WORK_ACK_NOTE : state.note,
     marker: state.tag,
     markerCommentId: state.commentId,
     markerAt: state.at,
@@ -517,7 +648,10 @@ export function resolveGitHubStatus(input: {
     ignoredUntrustedMarkers,
     ignoredBusinessIdMarkers,
     ignoredHandoffMarkers,
-    pendingFinalApproval: !!finalApproval || !!completion,
+    ignoredUnverifiedApprovalMarkers,
+    ignoredUnverifiedCompletionMarkers,
+    holdSuppressedMarkers,
+    pendingFinalApproval: !!finalApproved || !!completion,
   };
 }
 
@@ -1004,7 +1138,10 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
         if (resolved.ignoredNoticeMarkers > 0) lines.push(`무시된 다른 저장소 공지 표지: ${resolved.ignoredNoticeMarkers}건`);
         if (resolved.ignoredUntrustedMarkers > 0) lines.push(`무시된 비신뢰 작성자 표지: ${resolved.ignoredUntrustedMarkers}건 (저장소 오너 아님)`);
         if (resolved.ignoredBusinessIdMarkers > 0) lines.push(`무시된 업무 ID 불일치·미연결 표지: ${resolved.ignoredBusinessIdMarkers}건`);
-        if (resolved.ignoredHandoffMarkers > 0) lines.push(`무시된 인계 댓글 ID 불일치 표지: ${resolved.ignoredHandoffMarkers}건`);
+        if (resolved.ignoredHandoffMarkers > 0) lines.push(`무시된 QA_PASS/QA_HOLD 인계 댓글 ID 미표기·불일치 표지: ${resolved.ignoredHandoffMarkers}건 (최신 유효 [QA_READY] 댓글 ID 필요)`);
+        if (resolved.ignoredUnverifiedApprovalMarkers > 0) lines.push(`무시된 미검증 [FINAL_APPROVED] 표지: ${resolved.ignoredUnverifiedApprovalMarkers}건 (유효 [QA_PASS] 선행 또는 승인 근거 링크·참조 없음)`);
+        if (resolved.ignoredUnverifiedCompletionMarkers > 0) lines.push(`무시된 미검증 [WORK_COMPLETED] 표지: ${resolved.ignoredUnverifiedCompletionMarkers}건 (유효 [QA_PASS] 선행 또는 완료 근거 링크·커밋·릴리스 없음)`);
+        if (resolved.holdSuppressedMarkers > 0) lines.push(`HOLD 유지로 무시된 작업 수신·착수 표지: ${resolved.holdSuppressedMarkers}건 (새 [QA_READY] 재검증 대기)`);
         lines.push(`최근 업데이트: ${issue.updated_at}`, `원문: ${issue.html_url}`, "", "이슈 본문:", excerpt(issue.body) || "(본문 없음)");
         const title = issue.title.trim();
         const key = `${repo}#${issue.number}`;
@@ -1061,12 +1198,16 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
           `업무 ID: ${resolved.businessId ?? "표기 없음"}`,
           `현재 HEAD: ${resolved.headSha ?? "없음"}`,
           `상태 표지: [${resolved.marker}]${resolved.markerAt ? " · " + resolved.markerAt : ""}`,
-          "완료 근거: 신뢰된 작성자의 [FINAL_APPROVED] + [WORK_COMPLETED] (동일 업무 ID · 현재 HEAD 일치)",
+          "완료 근거: 신뢰된 작성자의 [QA_READY] → [QA_PASS](인계 댓글 ID 일치) → [FINAL_APPROVED](승인 근거 링크·참조) → [WORK_COMPLETED](완료 근거 링크·커밋·릴리스) (동일 업무 ID · 현재 HEAD 일치)",
         ];
         if (resolved.staleShaMarkers > 0) lines.push(`무시된 이전 SHA 표지: ${resolved.staleShaMarkers}건 (현재 HEAD와 불일치)`);
         if (resolved.ignoredNoticeMarkers > 0) lines.push(`무시된 다른 저장소 공지 표지: ${resolved.ignoredNoticeMarkers}건`);
         if (resolved.ignoredUntrustedMarkers > 0) lines.push(`무시된 비신뢰 작성자 표지: ${resolved.ignoredUntrustedMarkers}건 (저장소 오너 아님)`);
         if (resolved.ignoredBusinessIdMarkers > 0) lines.push(`무시된 업무 ID 불일치·미연결 표지: ${resolved.ignoredBusinessIdMarkers}건`);
+        if (resolved.ignoredHandoffMarkers > 0) lines.push(`무시된 QA_PASS/QA_HOLD 인계 댓글 ID 미표기·불일치 표지: ${resolved.ignoredHandoffMarkers}건 (최신 유효 [QA_READY] 댓글 ID 필요)`);
+        if (resolved.ignoredUnverifiedApprovalMarkers > 0) lines.push(`무시된 미검증 [FINAL_APPROVED] 표지: ${resolved.ignoredUnverifiedApprovalMarkers}건 (유효 [QA_PASS] 선행 또는 승인 근거 링크·참조 없음)`);
+        if (resolved.ignoredUnverifiedCompletionMarkers > 0) lines.push(`무시된 미검증 [WORK_COMPLETED] 표지: ${resolved.ignoredUnverifiedCompletionMarkers}건 (유효 [QA_PASS] 선행 또는 완료 근거 링크·커밋·릴리스 없음)`);
+        if (resolved.holdSuppressedMarkers > 0) lines.push(`HOLD 유지로 무시된 작업 수신·착수 표지: ${resolved.holdSuppressedMarkers}건 (새 [QA_READY] 재검증 대기)`);
         lines.push(`최근 업데이트: ${pr.updated_at ?? pr.created_at ?? ""}`, `원문: ${pr.html_url ?? `https://github.com/${repo}/pull/${pr.number}`}`, "", "PR 본문:", excerpt(pr.body) || "(본문 없음)");
         tasksByKey.set(key, {
           key,
