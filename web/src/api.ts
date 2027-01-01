@@ -1,5 +1,6 @@
 import {SUPABASE_URL,PUBLISHABLE_KEY,SITE_URL} from "./config";
 import {createOfficeAuth} from "./auth.js";
+import {assertStatusAuthority,isReportStatus} from "./statuses";
 const common={"apikey":PUBLISHABLE_KEY,"Content-Type":"application/json"};
 function apiError(data:any,status:number){return new Error(typeof data?.message==="string"?data.message:typeof data?.msg==="string"?data.msg:"요청 실패 (HTTP "+status+")");}
 export const officeAuth=createOfficeAuth({url:SUPABASE_URL,key:PUBLISHABLE_KEY,siteUrl:SITE_URL});
@@ -23,7 +24,11 @@ export async function writeOffice(path:string,b:any){
   await rest("ai_office_messages","POST",{sender:"오피스 관리자",recipient:clean(b.recipient),content:clean(b.content),kind:b.kind,reply_to:b.reply_to??null});return {ok:true};
  }
  if(path==="report"){
-  if(!valid(b.summary,1,300)||!valid(b.detail??"",0,4000)||!["완료","진행중","내 차례"].includes(b.status))throw new Error("보고 입력을 확인하세요.");
+  if(!valid(b.summary,1,300)||!valid(b.detail??"",0,4000)||!isReportStatus(b.status))throw new Error("보고 입력을 확인하세요.");
+  // This browser path writes as the authenticated office owner ("오피스 관리자").
+  // Agent self-report never passes through the owner UI; the shared validator from
+  // ./statuses still rejects any non-owner attempt to declare 완료 / QA_PASS.
+  assertStatusAuthority("owner",b.status);
   await rest("ai_office_reports","POST",{agent:"오피스 관리자",department:"운영",status:b.status,summary:clean(b.summary),detail:clean(b.detail)||null});return {ok:true};
  }
  if(path==="agent"){
@@ -82,3 +87,6 @@ export async function deleteReport(id:string):Promise<{ok:true;id:string}>{
  if(typeof deletedId!=="string"||deletedId.toLowerCase()!==target)throw new ReportDeleteError("ambiguous","삭제된 보고서 ID가 요청과 달라 삭제를 확정하지 않았습니다. 목록을 새로고침해 확인해 주세요.");
  return {ok:true,id:deletedId};
 }
+// Re-exported so callers that only import the API layer still get the synced 6-status list
+// and the shared transition authority validator.
+export {REPORT_STATUS_VALUES,isReportStatus,REPORT_STATUS_META,statusTone,isOwnerOnlyStatus,isQaPassDeclaration,canSetReportStatus,assertStatusAuthority,StatusAuthorityError,statusSourceLabel,actorKindLabel,STATUS_AUTHORITY_NOTE} from "./statuses";
