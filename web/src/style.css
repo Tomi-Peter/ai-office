@@ -256,3 +256,80 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 .toast svg{flex:none}
 .toast span{min-width:0;overflow-wrap:anywhere}
 @media(prefers-reduced-motion:reduce){.toast{animation:none}}
+
+/* ===== 6-status report lifecycle (대기 · 진행중 · QA 검증중 · HOLD · 내 차례 · 완료) =====
+   Tone tokens are mirrored in web/src/statuses.ts (REPORT_STATUS_META) and the SQL proposal
+   docs/migrations/002_six_status_lifecycle.sql. Every badge/icon pair keeps > 5.9:1 text
+   contrast on the dark palette and adds a leading dot so color is not the only cue. */
+.status.s-gray,.status.s-blue,.status.s-purple,.status.s-red,.status.s-orange,.status.s-green{gap:5px;border:1px solid transparent}
+.status.s-gray::before,.status.s-blue::before,.status.s-purple::before,.status.s-red::before,.status.s-orange::before,.status.s-green::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.status.s-gray{background:#2f333c;color:#c8ccd4;border-color:#474d5a}
+.status.s-blue{background:#1c3a75;color:#9cc0ff;border-color:#2e55a3}
+.status.s-purple{background:#3d2468;color:#d9b5ff;border-color:#5c3f96}
+.status.s-red{background:#4e1826;color:#ff97a5;border-color:#7a2c3e}
+.status.s-orange{background:#4d3110;color:#ffc266;border-color:#7a551f}
+.status.s-green{background:#0f3d2c;color:#7fe6a8;border-color:#1c6147}
+.report .status,.reportModalNameRow .status{flex:none}
+.statIcon.violet{background:#35315b;color:#bdb2ff}
+.statIcon.gray{background:#2f333c;color:#c8ccd4}
+.statIcon.blue{background:#1c3a75;color:#9cc0ff}
+.statIcon.purple{background:#3d2468;color:#d9b5ff}
+.statIcon.red{background:#4e1826;color:#ff97a5}
+.statIcon.orange{background:#4d3110;color:#ffc266}
+.statIcon.green{background:#0f3d2c;color:#7fe6a8}
+.statsArea{margin-bottom:20px;min-width:0}
+.statsArea .stats{margin-bottom:0}
+.reportList .empty p{overflow-wrap:anywhere;max-width:100%}
+.msgMeta strong,.recipient{overflow-wrap:anywhere}
+
+/* Option A (locked): 7 stat tiles (전체 + 6 statuses) in a 2-row 4+3 grid on narrow
+   screens and a single 7-column row at ≥740px. No query switch or preview variants remain. */
+.stats.opt-grid{display:grid;gap:8px}
+.stats.opt-grid .stat{flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:11px 4px;min-width:0;border-radius:12px}
+.stats.opt-grid .statIcon{width:28px;height:28px;border-radius:8px}
+.stats.opt-grid .statIcon svg{width:16px;height:16px}
+.stats.opt-grid .stat>div{min-width:0;display:flex;flex-direction:column;align-items:center;gap:1px}
+.stats.opt-grid .stat p{font-size:12px;line-height:1.25;letter-spacing:-.2px;white-space:nowrap;max-width:100%}
+.stats.opt-grid .stat strong{font-size:20px;line-height:1.15;font-variant-numeric:tabular-nums}
+@media(min-width:740px){
+ .stats.opt-grid{grid-template-columns:repeat(7,minmax(0,1fr));gap:8px}
+ .stats.opt-grid .stat{gap:4px}
+}
+@media(max-width:739.98px){
+ .statsArea{margin-bottom:9px}
+ .stats.opt-grid{grid-template-columns:repeat(12,minmax(0,1fr));gap:7px}
+ .stats.opt-grid .stat{grid-column:span 3;gap:3px;padding:8px 2px;border-radius:11px}
+ .stats.opt-grid .stat:nth-child(n+5){grid-column:span 4}
+ .stats.opt-grid .statIcon{width:26px;height:26px}
+ .stats.opt-grid .statIcon svg{width:15px;height:15px}
+ .stats.opt-grid .stat>div{gap:0}
+ .stats.opt-grid .stat p{font-size:11px}
+ .stats.opt-grid .stat strong{font-size:19px}
+}
+@media(max-width:360px){
+ .stats.opt-grid{gap:5px}
+ .stats.opt-grid .stat{padding:7px 1px;gap:2px}
+ .stats.opt-grid .statIcon{width:24px;height:24px}
+ .stats.opt-grid .stat p{font-size:10.5px;letter-spacing:-.35px}
+ .stats.opt-grid .stat strong{font-size:18px}
+}
+/* Status provenance & change history (003 optional metadata; fallback when DB columns absent). */
+.statusHistory{flex:0 1 auto;min-height:0;display:flex;flex-direction:column;gap:6px;padding:10px 12px 11px;background:#131b2b;border-top:1px solid #263349;max-height:min(34dvh,250px);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+.statusHistoryHead{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.statusHistoryHead>span:first-child{flex:none;font-size:12px;font-weight:700;letter-spacing:.03em;color:#9db0cc}
+.statusHistoryFlag{flex:none;font-size:11px;font-weight:650;padding:2px 7px;border-radius:999px;background:#33241a;border:1px solid #6b4a2e;color:#ffcc96;white-space:nowrap}
+.statusHistoryFallback{margin:0;font-size:12.5px;line-height:1.5;color:#a9b7cf;overflow-wrap:anywhere}
+.statusProvenance{margin:0;display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 8px;font-size:12px;line-height:1.45}
+.statusProvenance dt{margin:0;color:#8e9fbb;font-weight:650;white-space:nowrap}
+.statusProvenance dd{margin:0;color:#dbe4f4;overflow-wrap:anywhere}
+.statusHistoryList{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:5px}
+.statusHistoryList li{padding:6px 8px;border-radius:8px;background:#182234;border:1px solid #2a3953}
+.statusHistoryLine{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.statusHistoryFlow{font-size:12.5px;font-weight:650;color:#dbe4f4;overflow-wrap:anywhere}
+.statusHistoryFlow b{color:#f0f4ff}
+.statusHistoryLine time{font-size:11px;color:#94a4be;white-space:nowrap}
+.statusHistoryActor{margin:1px 0 0;font-size:11.5px;color:#9fc0ff;font-weight:650;overflow-wrap:anywhere}
+.statusHistoryBasis{margin:2px 0 0;font-size:12px;line-height:1.5;color:#c6d1e5;overflow-wrap:anywhere}
+.statusHistoryNote{margin:0;font-size:11.5px;line-height:1.5;color:#94a4be;overflow-wrap:anywhere}
+@media(max-height:480px){.statusHistory{max-height:28dvh;padding:7px 10px;gap:4px}}
+
