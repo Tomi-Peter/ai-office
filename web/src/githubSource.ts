@@ -12,8 +12,8 @@
 //   Plain comments, stale-SHA markers, closed/merged state and unmarked legacy issues are NEVER
 //   guessed into PASS/완료. Unmarked issues are skipped (not shown as tasks) and counted honestly.
 // - Marker trust (QA PR #8 P1 fix):
-//   * Every marker carrying an 업무 ID must equal the item's exact 업무 ID; SHA-bound and
-//     privileged markers must include that exact 업무 ID. A mismatched marker is ignored.
+//   * Every marker carrying an 업무 ID must equal the item's exact 업무 ID. Privileged verdicts
+//     and approvals must include that exact 업무 ID; a mismatched or ambiguous marker is ignored.
 //   * [QA_PASS]/[QA_HOLD] that reference a handoff comment ID must match the item's latest
 //     valid [QA_READY] comment ID; a mismatch (e.g. 인계 ID 999) is ignored.
 //   * Privileged transitions [QA_PASS], [QA_HOLD], [OWNER_APPROVED], [FINAL_APPROVED],
@@ -412,7 +412,10 @@ export function resolveGitHubStatus(input: {
         ignoredBusinessIdMarkers++;
         continue;
       }
-      if (!markerBusinessId && (SHA_BOUND_MARKERS.has(marker.tag) || PRIVILEGED_AUTHOR_MARKERS.has(marker.tag))) {
+      if (!markerBusinessId && PRIVILEGED_AUTHOR_MARKERS.has(marker.tag)) {
+        // Privileged verdicts/approvals must state the exact 업무 ID. Non-privileged marker events
+        // (WORK_STARTED / QA_READY) are bound to the item's thread when they omit the ID, but a
+        // marker that names a different 업무 ID is still rejected by the check above.
         ignoredBusinessIdMarkers++;
         continue;
       }

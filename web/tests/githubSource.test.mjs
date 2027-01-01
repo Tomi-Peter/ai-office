@@ -647,6 +647,20 @@ test("P1-2b: [QA_PASS] with a mismatched handoff comment ID (999) does NOT overw
   assert.equal(valid.note, QA_PASS_NOTE);
   assert.equal(valid.markerCommentId, "102");
   assert.equal(valid.ignoredHandoffMarkers, 0);
+
+  // A developer [QA_READY] without an explicit 업무 ID is still bound to the item's thread,
+  // so a later owner QA_HOLD referencing its comment ID is verified and applied.
+  const readyWithoutId = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_A,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(100, `[QA_READY]\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_HOLD]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+    ],
+  });
+  assert.equal(readyWithoutId.status, "HOLD");
+  assert.equal(readyWithoutId.ignoredHandoffMarkers, 0);
 });
 
 test("P1-2c: untrusted third-party FINAL_APPROVED + WORK_COMPLETED never marks 완료", () => {
