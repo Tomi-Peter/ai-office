@@ -5,9 +5,9 @@ export type Pose="idle"|"walk"|"sit"|"type";
 export type Character={id:string;name:string;role:string;x:number;y:number;dir:Direction;female:boolean;pose:Pose;accent:string};
 export const roster:Character[]=[
  {id:"tomi",name:"토미",role:"총괄 · 의사결정",x:384,y:264,dir:"down",female:false,pose:"idle",accent:"#f6c75e"},
- {id:"pickle",name:"피클",role:"개발 · 실행 PM",x:138,y:153,dir:"down",female:false,pose:"idle",accent:"#67d5e6"},
- {id:"chatgpt",name:"ChatGPT",role:"기술 자문 · 분석",x:625,y:153,dir:"down",female:false,pose:"idle",accent:"#c794ee"},
- {id:"muse",name:"뮤즈",role:"디자인 · 제작 보조",x:139,y:352,dir:"down",female:true,pose:"idle",accent:"#f6c75e"},
+ {id:"pickle",name:"피클",role:"Sword & Rune 개발 · 자체 QA · 실행 PM",x:138,y:153,dir:"down",female:false,pose:"idle",accent:"#67d5e6"},
+ {id:"chatgpt",name:"ChatGPT",role:"기술 자문 · 분석 · 선택적 QA",x:625,y:153,dir:"down",female:true,pose:"idle",accent:"#c794ee"},
+ {id:"muse",name:"뮤즈",role:"도트·UI 디자인 보조 · 자료 제작",x:139,y:352,dir:"down",female:true,pose:"idle",accent:"#f6c75e"},
 ];
 export type Point={x:number;y:number};
 type Box=[number,number,number,number];
@@ -47,7 +47,35 @@ const hairRows=[
  ".OHHHHHHHHHHHHHHHHHHHHHHHHHO....",
 ];
 const skin="#f5c59d", shade="#d89173", light="#ffddba", ink="#201d2a";
+// Asset prepared from the original character direction, three facing rows.
+const spriteBounds=[
+ [[147,19,328,334],[467,18,650,334],[794,19,979,334],[1111,18,1289,334]],
+ [[157,375,328,690],[481,375,653,690],[798,379,980,690],[1120,377,1292,690]],
+ [[153,734,333,1062],[474,734,649,1061],[796,734,980,1061],[1117,734,1289,1062]]
+];
+let spriteSheet:HTMLImageElement|null=null;
+export function loadOfficeSprites(){
+ if(spriteSheet)return;
+ const img=new Image();img.src=new URL("./office-sprites.webp",document.baseURI).href;spriteSheet=img;
+}
+function drawAssetSprite(g:CanvasRenderingContext2D,a:Character,t:number):boolean{
+ const sheet=spriteSheet;if(!sheet?.complete||sheet.naturalWidth!==724)return false;
+ const col=roster.findIndex(c=>c.id===a.id);if(col<0)return false;
+ const row=a.dir==="up"?2:a.dir==="left"||a.dir==="right"?1:0;
+ const [l,top,r,b]=spriteBounds[row][col],sx=Math.floor((l-3)/2),sy=Math.floor((top-3)/2),sw=Math.ceil((r+3)/2)-sx,sh=Math.ceil((b+3)/2)-sy;
+ const h=79,w=Math.round(h*sw/sh),phase=a.pose==="walk"?Math.floor(t/125)%4:0,bob=phase===1||phase===3?1:0,flip=a.dir==="right";
+ g.save();g.imageSmoothingEnabled=false;g.translate(Math.round(a.x),Math.round(a.y-bob));if(flip)g.scale(-1,1);
+ const x=-Math.round(w/2),y=-h;
+ if(a.pose==="walk"&&row!==1){
+  const upper=Math.round(sh*.78),dh=Math.round(h*upper/sh),half=Math.floor(sw/2),dw=Math.round(w*half/sw),step=phase===1?2:phase===3?-2:0;
+  g.drawImage(sheet,sx,sy,sw,upper,x,y,w,dh);
+  g.drawImage(sheet,sx,sy+upper,half,sh-upper,x,y+dh-step,dw,h-dh+step);
+  g.drawImage(sheet,sx+half,sy+upper,sw-half,sh-upper,x+dw,y+dh+step,w-dw,h-dh-step);
+ }else g.drawImage(sheet,sx,sy,sw,sh,x,y,w,h);
+ g.restore();return true;
+}
 export function drawCharacter(g:CanvasRenderingContext2D,a:Character,t:number,scale=1.65){
+ if(drawAssetSprite(g,a,t))return;
  const left=Math.round(a.x-15*scale),top=Math.round(a.y-(a.pose==="sit"||a.pose==="type"?36:43)*scale);
  g.save();g.translate(left,top);g.scale(scale,scale);
  const isBack=a.dir==="up",side=a.dir==="left"||a.dir==="right",f=a.female;
@@ -100,7 +128,7 @@ export function drawRoom(g:CanvasRenderingContext2D){
  rect(g,16,44,736,7,"#716573");
  for(const [x,y,w,h,c] of [[20,54,232,143,"#b8babb"],[516,54,232,143,"#b3b8c4"],[20,218,232,176,"#c9b5ba"],[516,220,232,156,"#b9bac8"],[254,398,242,97,"#c0aea7"]] as [number,number,number,number,string][]){floor(g,x,y,w,h,c)}
  for(const [x,y,w,h] of [[16,196,234,18],[518,196,234,18],[16,395,234,18],[518,235,234,14],[518,379,234,14]]){rect(g,x,y,w,h,"#544b5e");rect(g,x+2,y+2,w-4,6,"#c4b4b8");rect(g,x+2,y+h-4,w-4,3,"#7f7484")}
- rect(g,281,58,206,81,"#514650");rect(g,284,61,200,75,"#6b5c63");rect(g,291,67,186,62,"#e5dad0");text(g,"AI OFFICE",384,87,"#3e4157",18);text(g,"프로젝트 상황판",384,109,"#5d566a",13);rect(g,311,118,144,3,"#9daeb4");
+ rect(g,281,58,206,81,"#514650");rect(g,284,61,200,75,"#6b5c63");rect(g,291,67,186,62,"#e5dad0");text(g,"Sword & Rune",384,87,"#3e4157",18);text(g,"프로젝트 상황판",384,109,"#5d566a",13);rect(g,311,118,144,3,"#9daeb4");
  shelf(g,196,61);shelf(g,685,60);shelf(g,197,240);shelf(g,412,409);desk(g,64,91);desk(g,530,91);desk(g,64,287,true);
  chair(g,138,166);chair(g,625,166);chair(g,139,365);
  plant(g,24,75,1);plant(g,218,151,.75);plant(g,718,124,.9);plant(g,23,238,1.15);plant(g,209,348,.9);plant(g,487,151,.9);plant(g,501,432,.9);plant(g,708,408,1);plant(g,363,424,.7);
@@ -109,7 +137,7 @@ export function drawRoom(g:CanvasRenderingContext2D){
  rect(g,550,294,158,52,"#6a514b");rect(g,553,297,152,46,"#d6b08b");rect(g,557,300,144,4,"#ebcda9");for(let i=0;i<3;i++){chair(g,568+i*55,281);chair(g,568+i*55,360)}rect(g,614,307,28,20,"#e7e0da");rect(g,620,312,16,2,"#a2aad1");
  sofa(g,254,401);rect(g,290,452,53,25,"#695657");rect(g,293,454,47,20,"#d6b18c");rect(g,307,457,15,10,"#f3e7d5");
  // rugs and room signage (signs on the wall rather than floating state badges)
- tag(g,"개발실",132,65,96);tag(g,"분석 · 기술실",626,65,130);tag(g,"디자인 스튜디오",136,252,145);tag(g,"회의실",631,264,100);tag(g,"라운지",314,394,92);tag(g,"프로젝트 보드",638,402,125);
+ tag(g,"개발실",132,65,96);tag(g,"분석 · 기술실",626,65,130);tag(g,"디자인 스튜디오",136,252,145);tag(g,"회의실",631,264,100);tag(g,"라운지",314,394,92);tag(g,"회의 자료",638,402,105);
  rect(g,353,477,62,4,"#8d7f87");
 }
 export function drawScene(g:CanvasRenderingContext2D,background:HTMLCanvasElement,chars:Character[],selected:string,t:number){
