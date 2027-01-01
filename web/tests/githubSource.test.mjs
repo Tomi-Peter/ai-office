@@ -23,7 +23,20 @@ import {
   githubTaskToReport,
   computeNextPollAllowedAt,
   fetchGitHubTasks,
+  CLOSED_PULLS_PER_PAGE,
+  isTrustedAuthor,
+  extractHandoffCommentIds,
+  extractLinkedIssueNumbers,
 } from "../.test-build/githubSource.js";
+import {
+  REPORT_STATUS_META,
+  REPORT_STATUS_VALUES,
+  normalizeReportStatus,
+  statusLabel,
+  statusTone,
+  isReportStatus,
+  canSetReportStatus,
+} from "../.test-build/statuses.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = "Tomi-Peter/sword-rune";
@@ -40,6 +53,9 @@ function pullsUrl(repo, page = 1) {
 }
 function commentsUrl(repo, number, page = 1) {
   return `https://api.github.com/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`;
+}
+function closedPullsUrl(repo) {
+  return `https://api.github.com/repos/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=${CLOSED_PULLS_PER_PAGE}&page=1`;
 }
 
 function makeResponse(status, body, headers = {}) {
@@ -91,8 +107,8 @@ function ghIssue(number, over = {}) {
     ...over,
   };
 }
-function ghComment(id, body, createdAt = "2027-01-01T00:10:00Z") {
-  return { id, body, created_at: createdAt, updated_at: createdAt, html_url: `https://github.com/x/y/issues/1#issuecomment-${id}`, user: { login: "Tomi-Peter" } };
+function ghComment(id, body, createdAt = "2027-01-01T00:10:00Z", user = { login: "Tomi-Peter" }, author_association = "OWNER") {
+  return { id, body, created_at: createdAt, updated_at: createdAt, html_url: `https://github.com/x/y/issues/1#issuecomment-${id}`, user, author_association };
 }
 
 // ---------------------------------------------------------------------------
@@ -327,10 +343,11 @@ test("완료 requires explicit FINAL_APPROVED + WORK_COMPLETED on the same curre
 // Fetch pipeline: pagination, dedup, ETag/304, rate limit, network
 // ---------------------------------------------------------------------------
 
-function baseRoutes({ repo = REPO, issues, pulls = [], comments = {} }) {
+function baseRoutes({ repo = REPO, issues, pulls = [], comments = {}, closedPulls = [] }) {
   const routes = {};
   routes[issueUrl(repo, 1)] = { body: issues };
   routes[pullsUrl(repo, 1)] = { body: pulls };
+  routes[closedPullsUrl(repo)] = { body: closedPulls };
   for (const [n, pages] of Object.entries(comments)) {
     routes[commentsUrl(repo, Number(n), 1)] = Array.isArray(pages) ? { body: pages } : pages;
   }
@@ -348,6 +365,7 @@ test("pagination, comment dedup and repo#number dedup", async () => {
     [pullsUrl(REPO, 1)]: {
       body: Array.from({ length: 10 }, (_, i) => ({ number: i + 1, draft: true, head: { sha: SHA_A } })),
     },
+    [closedPullsUrl(REPO)]: { body: [] },
     [commentsUrl(REPO, 1, 1)]: {
       body: [ghComment(100, `[WORK_STARTED]\n업무 ID: T-DUP`, "2027-01-01T00:01:00Z")],
       headers: { link: `<${commentsUrl(REPO, 1, 2)}>; rel="next"` },
@@ -370,13 +388,15 @@ test("pagination, comment dedup and repo#number dedup", async () => {
   assert.equal(res.status, "ok");
   // page 2 fetched for issues (pagination followed)
   assert.ok(res.stats.requests >= 2);
-  // Only canonical repo#2 survived the business-ID dedup (updated 00:05 > 00:01)
+  // Canonical entry is repo#1: its later valid explicit QA_READY (00:02, QA 검증중) cannot be
+  // regressed by repo#2's newer WORK_STARTED (00:05, 진행중) even though #2's updated_at is later.
   assert.equal(res.tasks.length, 1);
-  assert.equal(res.tasks[0].key, `${REPO}#2`);
+  assert.equal(res.tasks[0].key, `${REPO}#1`);
+  assert.equal(res.tasks[0].status, "QA 검증중");
   assert.equal(res.deduped, 1);
   assert.equal(res.skippedUnmarked, 4);
   // latestCommentId cursor is tracked for polling dedup
-  assert.equal(res.tasks[0].latestCommentId, "200");
+  assert.equal(res.tasks[0].latestCommentId, "101");
 });
 
 test("similar titles without explicit 업무 ID are not fuzzy-merged", async () => {
@@ -400,22 +420,23 @@ test("ETag conditional requests send If-None-Match and reuse 304 cached bodies w
   const issueBody = [ghIssue(1, { pull_request: { url: "x" } })];
   const pullBody = [{ number: 1, draft: true, head: { sha: SHA_A } }];
   const commentBody = [ghComment(1, `[QA_READY]\n업무 ID: T-ETAG\nHEAD: ${SHA_A}`)];
-  routes[issueUrl(REPO, 1)] = () => (mode === "304" ? makeResponse(304, null, { etag: 'W/"i1"', "x-ratelimit-remaining": "59" }) : makeResponse(200, issueBody, { etag: 'W/"i1"', "x-ratelimit-remaining": "59" }));
+  routes[issueUrl(REPO, 1)] = () => (mode === "304" ? makeResponse(304, null, { etag: 'W/"i2"', "x-ratelimit-remaining": "59" }) : makeResponse(200, issueBody, { etag: 'W/"i2"', "x-ratelimit-remaining": "59" }));
   routes[pullsUrl(REPO, 1)] = () => (mode === "304" ? makeResponse(304, null, { etag: 'W/"p1"' }) : makeResponse(200, pullBody, { etag: 'W/"p1"' }));
+  routes[closedPullsUrl(REPO)] = () => (mode === "304" ? makeResponse(304, null, { etag: 'W/"cl1"' }) : makeResponse(200, [], { etag: 'W/"cl1"' }));
   routes[commentsUrl(REPO, 1, 1)] = () => (mode === "304" ? makeResponse(304, null, { etag: 'W/"c1"' }) : makeResponse(200, commentBody, { etag: 'W/"c1"' }));
 
   const first = await fetchGitHubTasks({ repos: [REPO], fetchImpl: makeFetch(routes), storage, now: () => 1000 });
   assert.equal(first.ok, true);
   assert.equal(first.tasks.length, 1);
-  assert.equal(first.stats.requests, 3);
+  assert.equal(first.stats.requests, 4);
   assert.equal(first.stats.notModified, 0);
 
   mode = "304";
   const fetch2 = makeFetch(routes);
   const second = await fetchGitHubTasks({ repos: [REPO], fetchImpl: fetch2, storage, now: () => 5000 });
   assert.equal(second.ok, true);
-  assert.equal(second.stats.requests, 3);
-  assert.equal(second.stats.notModified, 3);
+  assert.equal(second.stats.requests, 4);
+  assert.equal(second.stats.notModified, 4);
   assert.equal(second.tasks.length, 1);
   assert.equal(second.tasks[0].status, "QA 검증중");
   assert.equal(second.tasks[0].businessId, "T-ETAG");
@@ -568,10 +589,253 @@ test("auto-refresh pacing spreads the remaining rate-limit budget and waits for 
   const routes = {
     [issueUrl(REPO, 1)]: { body: [], headers },
     [pullsUrl(REPO, 1)]: { body: [], headers },
+    [closedPullsUrl(REPO)]: { body: [], headers },
   };
   const res = await fetchGitHubTasks({ repos: [REPO], fetchImpl: makeFetch(routes), storage: memStorage(), now: () => now });
   assert.equal(res.ok, true);
   assert.equal(res.nextPollAllowedAt, new Date(resetSec * 1000).toISOString());
+});
+
+// ---------------------------------------------------------------------------
+// PR #8 P1 regression fixes (QA comment 8276184901)
+// ---------------------------------------------------------------------------
+
+test("P1-2a: [QA_PASS] with a different 업무 ID does NOT overwrite the item's HOLD", () => {
+  const resolved = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_A,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_HOLD]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+      ghComment(102, `[QA_PASS]\n업무 ID: T-OTHER\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:03:00Z"),
+    ],
+  });
+  assert.equal(resolved.status, "HOLD");
+  assert.equal(resolved.marker, "QA_HOLD");
+  assert.equal(resolved.markerCommentId, "101");
+  assert.equal(resolved.ignoredBusinessIdMarkers, 1);
+});
+
+test("P1-2b: [QA_PASS] with a mismatched handoff comment ID (999) does NOT overwrite HOLD", () => {
+  const resolved = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_A,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_HOLD]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+      ghComment(102, `[QA_PASS]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}\n인계 ID: 999`, "2027-01-01T00:03:00Z"),
+    ],
+  });
+  assert.equal(resolved.status, "HOLD");
+  assert.equal(resolved.markerCommentId, "101");
+  assert.equal(resolved.ignoredHandoffMarkers, 1);
+
+  // The same QA_PASS with the matching handoff ID is accepted (stays QA 검증중 + note).
+  const valid = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_A,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_HOLD]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100`, "2027-01-01T00:02:00Z"),
+      ghComment(102, `[QA_PASS]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 100\n인계 URL: https://github.com/${REPO}/pull/8#issuecomment-100`, "2027-01-01T00:03:00Z"),
+    ],
+  });
+  assert.equal(valid.status, "QA 검증중");
+  assert.equal(valid.note, QA_PASS_NOTE);
+  assert.equal(valid.markerCommentId, "102");
+  assert.equal(valid.ignoredHandoffMarkers, 0);
+});
+
+test("P1-2c: untrusted third-party FINAL_APPROVED + WORK_COMPLETED never marks 완료", () => {
+  const attacker = { login: "mallory-qa" };
+  const resolved = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_A,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+      ghComment(101, `[QA_PASS]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:02:00Z"),
+      ghComment(102, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:03:00Z", attacker, "NONE"),
+      ghComment(103, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:04:00Z", attacker, "NONE"),
+    ],
+  });
+  assert.equal(resolved.status, "QA 검증중");
+  assert.equal(resolved.note, QA_PASS_NOTE);
+  assert.equal(resolved.ignoredUntrustedMarkers, 2);
+
+  // Even an OWNER/MEMBER/CONTRIBUTOR association on another login is rejected.
+  for (const assoc of ["NONE", "CONTRIBUTOR", "MEMBER", "COLLABORATOR", "FIRST_TIME_CONTRIBUTOR"]) {
+    const r = resolveGitHubStatus({
+      repo: REPO,
+      headSha: SHA_A,
+      body: "업무 ID: T-9",
+      comments: [
+        ghComment(100, `[QA_READY]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z"),
+        ghComment(101, `[QA_HOLD]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:02:00Z"),
+        ghComment(102, `[QA_PASS]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:03:00Z", attacker, assoc),
+      ],
+    });
+    assert.equal(r.status, "HOLD", `assoc ${assoc} must not promote`);
+    assert.equal(r.ignoredUntrustedMarkers, 1);
+  }
+
+  // Repo owner login match (even with association NONE) and association OWNER are trusted per rule.
+  assert.equal(isTrustedAuthor({ user: { login: "tomi-peter" }, author_association: "NONE" }, REPO), true);
+  assert.equal(isTrustedAuthor({ user: { login: "Tomi-Peter" }, author_association: null }, REPO), true);
+  assert.equal(isTrustedAuthor({ user: { login: "someone-else" }, author_association: "OWNER" }, REPO), true);
+  assert.equal(isTrustedAuthor({ user: { login: "member-user" }, author_association: "MEMBER" }, REPO), false);
+  assert.equal(isTrustedAuthor({ user: null, author_association: "OWNER" }, REPO), true);
+  assert.equal(isTrustedAuthor({}, REPO), false);
+});
+
+test("P1-2: handoff ID extractor accepts label formats and ignores UUID report IDs", () => {
+  assert.deepEqual(extractHandoffCommentIds("인계 GitHub 댓글 ID: 8276112223\n인계 URL: https://github.com/Tomi-Peter/ai-office/pull/8#issuecomment-8276112223"), ["8276112223"]);
+  assert.deepEqual(extractHandoffCommentIds("인계 ID: 999"), ["999"]);
+  assert.deepEqual(extractHandoffCommentIds("인계: 999"), ["999"]);
+  assert.deepEqual(extractHandoffCommentIds("handoff id: 999"), ["999"]);
+  assert.deepEqual(extractHandoffCommentIds("handoff: 999"), ["999"]);
+  assert.deepEqual(extractHandoffCommentIds("인계 댓글 ID: 999"), ["999"]);
+  assert.deepEqual(extractHandoffCommentIds("피클 인계 보고 ID: 34c3d2c0-9d04-4149-9fe9-5102fdaca0fc"), []);
+  assert.deepEqual(extractHandoffCommentIds("인계 ID: 34c3d2c0-9d04-4149-9fe9-5102fdaca0fc"), []);
+  assert.deepEqual(extractHandoffCommentIds("인계 없음"), []);
+});
+
+test("P1-2: untrusted QA_HOLD/QA_PASS marker with a matching handoff ID is still ignored", () => {
+  const attacker = { login: "mallory-qa" };
+  const resolved = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_A,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(100, `[QA_READY]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:01:00Z", attacker, "NONE"),
+      ghComment(101, `[QA_PASS]\n업무 ID: T-9\nHEAD SHA: ${SHA_A}\n인계 ID: 100`, "2027-01-01T00:02:00Z", attacker, "NONE"),
+    ],
+  });
+  // QA_READY is allowed from a developer agent, but the privileged QA_PASS is not.
+  assert.equal(resolved.status, "QA 검증중");
+  assert.equal(resolved.note, "");
+  assert.equal(resolved.ignoredUntrustedMarkers, 1);
+});
+
+test("P1-3a: a late plain comment on parent issue #7 does not drop linked PR #8 HOLD or regress to 진행중", async () => {
+  const BID = "AI-OFFICE-GITHUB-SOURCE-20270101";
+  const routes = baseRoutes({
+    repo: REPO2,
+    issues: [
+      ghIssue(7, { title: "부모 이슈 #7", body: `업무 ID: ${BID}`, updated_at: "2027-01-01T05:00:00Z" }),
+      ghIssue(8, { title: "PR #8 후보", body: `Ref #7\n업무 ID: ${BID}`, pull_request: { url: "x" }, updated_at: "2027-01-01T00:03:00Z" }),
+    ],
+    pulls: [{ number: 8, draft: true, head: { sha: SHA_A } }],
+    comments: {
+      7: [
+        ghComment(700, `[WORK_STARTED]\n업무 ID: ${BID}`, "2027-01-01T00:01:00Z"),
+        ghComment(701, "늦게 추가된 일반 댓글 (표지 없음)", "2027-01-01T05:00:00Z"),
+      ],
+      8: [
+        ghComment(800, `[QA_READY]\n업무 ID: ${BID}\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:02:00Z"),
+        ghComment(801, `[QA_HOLD]\n업무 ID: ${BID}\nHEAD SHA: ${SHA_A}\n인계 GitHub 댓글 ID: 800`, "2027-01-01T00:03:00Z"),
+      ],
+    },
+  });
+  const res = await fetchGitHubTasks({ repos: [REPO2], fetchImpl: makeFetch(routes), storage: memStorage(), now: () => 1000 });
+  assert.equal(res.ok, true);
+  assert.equal(res.tasks.length, 1);
+  assert.equal(res.deduped, 1);
+  assert.equal(res.tasks[0].key, `${REPO2}#8`);
+  assert.equal(res.tasks[0].kind, "pull");
+  assert.equal(res.tasks[0].status, "HOLD");
+});
+
+test("P1-3a: explicit issue reference links PR and issue even when their 업무 ID labels differ", () => {
+  assert.deepEqual(extractLinkedIssueNumbers("Ref #7 (자동 종료용 Closes 아님)\n원본 이슈: https://github.com/Tomi-Peter/ai-office/issues/7"), [7]);
+  assert.deepEqual(extractLinkedIssueNumbers("Fixes #12, closes #13"), [12, 13]);
+  assert.deepEqual(extractLinkedIssueNumbers("관련 이슈 없음"), []);
+});
+
+test("P1-3b: closed/merged PR without trusted FINAL_APPROVED + WORK_COMPLETED is NOT shown as 완료", async () => {
+  const closedPulls = [
+    ghIssue(90, { title: "닫힌 PR (미완료 증거)", state: "closed", pull_request: { url: "x" }, head: { sha: SHA_A }, merged_at: "2027-01-01T00:10:00Z" }),
+    ghIssue(91, { title: "닫힌 PR (승인만 있음)", state: "closed", pull_request: { url: "x" }, head: { sha: SHA_A } }),
+    ghIssue(92, { title: "닫힌 PR (제3자 승인)", state: "closed", pull_request: { url: "x" }, head: { sha: SHA_A } }),
+  ];
+  const routes = baseRoutes({
+    issues: [],
+    closedPulls,
+    comments: {
+      90: [ghComment(900, `[QA_READY]\n업무 ID: T-C\nHEAD SHA: ${SHA_A}`), ghComment(901, `[QA_PASS]\n업무 ID: T-C\nHEAD SHA: ${SHA_A}`)],
+      91: [
+        ghComment(910, `[QA_READY]\n업무 ID: T-C2\nHEAD SHA: ${SHA_A}`),
+        ghComment(911, `[FINAL_APPROVED]\n업무 ID: T-C2\nHEAD SHA: ${SHA_A}`),
+      ],
+      92: [
+        ghComment(920, `[QA_READY]\n업무 ID: T-C3\nHEAD SHA: ${SHA_A}`),
+        ghComment(921, `[FINAL_APPROVED]\n업무 ID: T-C3\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:02:00Z", { login: "mallory-qa" }, "NONE"),
+        ghComment(922, `[WORK_COMPLETED]\n업무 ID: T-C3\nHEAD SHA: ${SHA_A}`, "2027-01-01T00:03:00Z", { login: "mallory-qa" }, "NONE"),
+      ],
+    },
+  });
+  const fetchImpl = makeFetch(routes);
+  const res = await fetchGitHubTasks({ repos: [REPO], fetchImpl, storage: memStorage(), now: () => 1000 });
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.tasks, []);
+  assert.ok(fetchImpl.calls.some((c) => c.url === closedPullsUrl(REPO)));
+  assert.equal(fetchImpl.calls.filter((c) => c.url === closedPullsUrl(REPO)).length, 1);
+});
+
+test("P1-3b: closed/merged PR WITH trusted FINAL_APPROVED + WORK_COMPLETED is fetched and shown as 완료", async () => {
+  const closedPulls = [
+    ghIssue(94, { title: "닫힌 PR (증거 불일치)", state: "closed", pull_request: { url: "x" }, head: { sha: SHA_A } }),
+    ghIssue(95, { title: "닫힌 완료 PR", state: "closed", body: "업무 ID: T-DONE", pull_request: { url: "x" }, head: { sha: SHA_B }, merged_at: "2027-01-01T04:00:00Z", updated_at: "2027-01-01T04:00:00Z" }),
+  ];
+  const routes = baseRoutes({
+    issues: [],
+    closedPulls,
+    comments: {
+      94: [
+        ghComment(940, `[QA_READY]\n업무 ID: T-BAD\nHEAD SHA: ${SHA_A}`),
+        ghComment(941, `[FINAL_APPROVED]\n업무 ID: T-BAD\nHEAD SHA: ${SHA_A}`),
+        ghComment(942, `[WORK_COMPLETED]\n업무 ID: T-OTHER\nHEAD SHA: ${SHA_A}`),
+      ],
+      95: [
+        ghComment(950, `[QA_READY]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}`, "2027-01-01T01:00:00Z"),
+        ghComment(951, `[QA_PASS]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}`, "2027-01-01T02:00:00Z"),
+        ghComment(952, `[FINAL_APPROVED]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}`, "2027-01-01T03:00:00Z"),
+        ghComment(953, `[WORK_COMPLETED]\n업무 ID: T-DONE\nHEAD SHA: ${SHA_B}`, "2027-01-01T04:00:00Z"),
+      ],
+    },
+  });
+  const fetchImpl = makeFetch(routes);
+  const res = await fetchGitHubTasks({ repos: [REPO], fetchImpl, storage: memStorage(), now: () => 1000 });
+  assert.equal(res.ok, true);
+  assert.equal(res.tasks.length, 1);
+  const task = res.tasks[0];
+  assert.equal(task.key, `${REPO}#95`);
+  assert.equal(task.kind, "pull");
+  assert.equal(task.state, "closed");
+  assert.equal(task.status, "완료");
+  assert.equal(task.businessId, "T-DONE");
+  assert.equal(task.marker, "WORK_COMPLETED");
+  assert.ok(task.detail.includes("MERGED"));
+  assert.equal(fetchImpl.calls.filter((c) => c.url === closedPullsUrl(REPO)).length, 1);
+});
+
+test("P1-1: UI exposes exactly the 5 statuses and maps legacy '내 차례' rows to HOLD for display/aggregation", () => {
+  assert.deepEqual([...REPORT_STATUS_VALUES], ["대기", "진행중", "QA 검증중", "HOLD", "완료"]);
+  assert.deepEqual(REPORT_STATUS_META.map((m) => m.label), ["대기", "진행중", "QA 검증중", "HOLD", "완료"]);
+  assert.equal(JSON.stringify(REPORT_STATUS_META).includes("대표 승인 " + "대기"), false);
+  assert.equal(isReportStatus("내 차례"), false, "legacy value is not a visible/writable status");
+  assert.equal(normalizeReportStatus("내 차례"), "HOLD");
+  assert.equal(normalizeReportStatus("HOLD"), "HOLD");
+  assert.equal(normalizeReportStatus("완료"), "완료");
+  assert.equal(statusLabel("내 차례"), "HOLD");
+  assert.equal(statusTone("내 차례"), "red");
+  assert.equal(statusLabel("대기"), "대기");
+  assert.equal(statusLabel("알 수 없음"), "알 수 없음");
+  assert.equal(canSetReportStatus("owner", "내 차례"), false);
+  assert.deepEqual([...REPORT_STATUS_META.map((m) => m.value)], ["대기", "진행중", "QA 검증중", "HOLD", "완료"]);
 });
 
 // ---------------------------------------------------------------------------

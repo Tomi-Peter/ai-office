@@ -282,8 +282,9 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 .reportList .empty p{overflow-wrap:anywhere;max-width:100%}
 .msgMeta strong,.recipient{overflow-wrap:anywhere}
 
-/* Option A (locked): 7 stat tiles (전체 + 6 statuses) in a 2-row 4+3 grid on narrow
-   screens and a single 7-column row at ≥740px. No query switch or preview variants remain. */
+/* PR #8 5-status screen contract: 6 stat tiles (전체 + 대기·진행중·QA 검증중·HOLD·완료) in a
+   2-row 3+3 grid on narrow screens and a single 6-column row at ≥740px. Legacy DB '내 차례'
+   rows are aggregated into HOLD; no 6th status tile is rendered. */
 .stats.opt-grid{display:grid;gap:8px}
 .stats.opt-grid .stat{flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:11px 4px;min-width:0;border-radius:12px}
 .stats.opt-grid .statIcon{width:28px;height:28px;border-radius:8px}
@@ -292,14 +293,13 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 .stats.opt-grid .stat p{font-size:12px;line-height:1.25;letter-spacing:-.2px;white-space:nowrap;max-width:100%}
 .stats.opt-grid .stat strong{font-size:20px;line-height:1.15;font-variant-numeric:tabular-nums}
 @media(min-width:740px){
- .stats.opt-grid{grid-template-columns:repeat(7,minmax(0,1fr));gap:8px}
+ .stats.opt-grid{grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
  .stats.opt-grid .stat{gap:4px}
 }
 @media(max-width:739.98px){
  .statsArea{margin-bottom:9px}
  .stats.opt-grid{grid-template-columns:repeat(12,minmax(0,1fr));gap:7px}
- .stats.opt-grid .stat{grid-column:span 3;gap:3px;padding:8px 2px;border-radius:11px}
- .stats.opt-grid .stat:nth-child(n+5){grid-column:span 4}
+ .stats.opt-grid .stat{grid-column:span 4;gap:3px;padding:8px 2px;border-radius:11px}
  .stats.opt-grid .statIcon{width:26px;height:26px}
  .stats.opt-grid .statIcon svg{width:15px;height:15px}
  .stats.opt-grid .stat>div{gap:0}

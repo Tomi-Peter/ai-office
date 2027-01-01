@@ -1,8 +1,8 @@
 import {getOffice,writeOffice,deleteReport} from "./api";
 import {fetchGitHubTasks,githubTaskToReport,GITHUB_POLL_INTERVAL_MS,extractBusinessId} from "./githubSource";
-import {REPORT_STATUS_META,REPORT_STATUS_VALUES,statusTone,statusLabel,STATUS_AUTHORITY_NOTE,statusSourceLabel,actorKindLabel} from "./statuses";
+import {REPORT_STATUS_META,REPORT_STATUS_VALUES,statusTone,statusLabel,normalizeReportStatus,STATUS_AUTHORITY_NOTE,statusSourceLabel,actorKindLabel} from "./statuses";
 import {useEffect,useRef,useState} from "react";
-import {Bot,ClipboardList,Users,RefreshCw,Search,Plus,ShieldCheck,Copy,X,Check,CheckCircle,UserRound,Link2,Menu,Maximize2,AlertCircle,Trash2,Hourglass,CirclePlay,OctagonAlert,RotateCcw} from "lucide-react";
+import {Bot,ClipboardList,Users,RefreshCw,Search,Plus,ShieldCheck,Copy,X,Check,CheckCircle,Link2,Menu,Maximize2,AlertCircle,Trash2,Hourglass,CirclePlay,OctagonAlert,RotateCcw} from "lucide-react";
 
 type StatusHistoryEntry={from_status?:string|null;to_status:string;actor_kind?:string|null;actor?:string|null;basis?:string|null;created_at?:string|null};
 type Report={id:string;agent:string;department:string;status:string;summary:string;detail:string|null;created_at:string;
@@ -19,7 +19,7 @@ const title={reports:"업무 보고",agents:"에이전트 연결"};
 const fmt=(s:string)=>new Intl.DateTimeFormat("ko-KR",{timeZone:"Asia/Seoul",month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false}).format(new Date(s));
 const safeFmt=(s?:string|null)=>s&&!Number.isNaN(new Date(s).getTime())?fmt(s):"";
 const statusBadgeClass=(s:string)=>"status s-"+statusTone(s);
-const STATUS_ICON:Record<string,IconComponent>={대기:Hourglass,진행중:CirclePlay,"QA 검증중":ShieldCheck,HOLD:OctagonAlert,"내 차례":UserRound,완료:CheckCircle};
+const STATUS_ICON:Record<string,IconComponent>={대기:Hourglass,진행중:CirclePlay,"QA 검증중":ShieldCheck,HOLD:OctagonAlert,완료:CheckCircle};
 const tint=(n:string)=>["violet","blue","green","amber","pink"][Array.from(n).reduce((a,c)=>a+c.charCodeAt(0),0)%5];
 const profile=(name:string)=>{
  const n=name.trim().toLowerCase();
@@ -154,7 +154,7 @@ export default function Office({onLogout}:{onLogout:()=>void}){
  const refreshing=useRef(false), submitting=useRef(false); async function refresh(){
   if(refreshing.current)return;refreshing.current=true;setLoading(true);
   try{const data=await getOffice() as Record<string,any>;
-   const errs:Record<string,string>={};for(const s of ["reports","agents"]){if(data[s]?.error)errs[s]=data[s].error;else if(Array.isArray(data[s]?.data)){if(s==="reports")setReports(data[s].data.filter((r:Report)=>!recentlyDeleted(r.id)));if(s==="agents")setAgents(data[s].data);}else errs[s]="잘못된 서버 응답";}
+   const errs:Record<string,string>={};for(const s of ["reports","agents"]){if(data[s]?.error)errs[s]=data[s].error;else if(Array.isArray(data[s]?.data)){if(s==="reports")setReports(data[s].data.filter((r:Report)=>!recentlyDeleted(r.id)).map((r:Report)=>({...r,status:normalizeReportStatus(r.status)})));if(s==="agents")setAgents(data[s].data);}else errs[s]="잘못된 서버 응답";}
    setErrors(errs); if(!Object.keys(errs).length)setLast(new Date()); setLoaded(true);
   }catch(e){setErrors({all:e instanceof Error?e.message:"연결 실패"});setLoaded(true)}finally{refreshing.current=false;setLoading(false)}
  }
@@ -195,7 +195,7 @@ export default function Office({onLogout}:{onLogout:()=>void}){
  const copy=async(s:string,id:string)=>{try{await navigator.clipboard.writeText(s);setCopied(id);setTimeout(()=>setCopied(""),1600)}catch{setNotice("복사할 수 없습니다. 텍스트를 직접 선택해 주세요.")}};
  const ghBusinessIds=new Set(ghTasks.map(r=>r.businessId).filter(Boolean) as string[]);
  const ghUrls=new Set(ghTasks.map(r=>r.githubUrl).filter(Boolean) as string[]);
- const allReports:Report[]=[...ghTasks,...reports.filter(r=>{const bid=extractBusinessId((r.summary??"")+"\n"+(r.detail??""));if(bid&&ghBusinessIds.has(bid))return false;if(r.detail&&Array.from(ghUrls).some(u=>r.detail!.includes(u)))return false;return true}).map(r=>({...r,source:r.source??"legacy"}))].sort((a,b)=>new Date(b.created_at).getTime()-new Date(a.created_at).getTime());
+ const allReports:Report[]=[...ghTasks,...reports.filter(r=>{const bid=extractBusinessId((r.summary??"")+"\n"+(r.detail??""));if(bid&&ghBusinessIds.has(bid))return false;if(r.detail&&Array.from(ghUrls).some(u=>r.detail!.includes(u)))return false;return true}).map(r=>({...r,status:normalizeReportStatus(r.status),source:r.source??"legacy"}))].sort((a,b)=>new Date(b.created_at).getTime()-new Date(a.created_at).getTime());
  const departments=Array.from(new Set(allReports.map(r=>r.repoLabel||r.department)));
  const active=agents.filter(a=>a.active);
  const reportCounts:Record<string,number>={all:allReports.length};REPORT_STATUS_VALUES.forEach(s=>{reportCounts[s]=allReports.filter(r=>r.status===s).length});

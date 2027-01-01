@@ -10,5 +10,5 @@
     "noEmit": false,
     "declaration": false
   },
-  "files": ["src/githubSource.ts"]
+  "files": ["src/githubSource.ts", "src/statuses.ts"]
 }

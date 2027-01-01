@@ -11,6 +11,21 @@
 //     [FINAL_APPROVED] + [WORK_COMPLETED] (same current HEAD + same 업무 ID) -> 완료
 //   Plain comments, stale-SHA markers, closed/merged state and unmarked legacy issues are NEVER
 //   guessed into PASS/완료. Unmarked issues are skipped (not shown as tasks) and counted honestly.
+// - Marker trust (QA PR #8 P1 fix):
+//   * Every marker carrying an 업무 ID must equal the item's exact 업무 ID; SHA-bound and
+//     privileged markers must include that exact 업무 ID. A mismatched marker is ignored.
+//   * [QA_PASS]/[QA_HOLD] that reference a handoff comment ID must match the item's latest
+//     valid [QA_READY] comment ID; a mismatch (e.g. 인계 ID 999) is ignored.
+//   * Privileged transitions [QA_PASS], [QA_HOLD], [OWNER_APPROVED], [FINAL_APPROVED],
+//     [WORK_COMPLETED] are accepted ONLY from the repository owner
+//     (user.login.toLowerCase() === repoOwner.toLowerCase() OR author_association === 'OWNER').
+//     Any other author (NONE/CONTRIBUTOR/MEMBER/COLLABORATOR/FIRST_* etc.) or missing author
+//     is rejected: an untrusted author can never promote an item to PASS/OWNER_APPROVED/완료.
+//   * Linked issue/PR entries sharing an 업무 ID (or an explicit issue ref from the PR body) merge
+//     by valid explicit marker timestamp/priority — never by raw updated_at of plain comments.
+//   * Closed PRs are queried with a bounded state=closed single page solely to surface PRs that
+//     carry BOTH trusted explicit [FINAL_APPROVED] and [WORK_COMPLETED] on the same 업무 ID and
+//     matching HEAD SHA. closed/merged alone never infers 완료.
 // - Conditional requests (ETag / If-None-Match) + localStorage cache; a 304 response does not
 //   consume the unauthenticated 60 req/hour rate limit. Retry-After / X-RateLimit-* / 403 / 429
 //   and network failures degrade to a stale cached snapshot with an honest polling status.
@@ -72,6 +87,8 @@ export const ISSUES_PER_PAGE = 10;
 export const MAX_LIST_PAGES = 2;
 export const MAX_COMMENT_PAGES = 3;
 export const COMMENTS_PER_PAGE = 100;
+// Bounded closed-PR completion check: one page of the most recently updated closed PRs per repo.
+export const CLOSED_PULLS_PER_PAGE = 6;
 const REQUEST_TIMEOUT_MS = 12_000;
 
 export type GitHubSourceErrorCode = "repo_not_allowed" | "rate_limited" | "network" | "http" | "invalid_response";
@@ -179,6 +196,28 @@ export function isCrossRepoNotice(body: unknown, repo: string): boolean {
   return !!target && target.toLowerCase() !== repo.toLowerCase();
 }
 
+// Explicit issue references in a PR body (same repo): `Ref #7`, `Closes #7`, `Fixes #7`,
+// `Resolves #7`, or `원본 이슈: .../issues/7`. Used only to link an issue and PR that already
+// exist as resolved tasks; never fuzzy title matching.
+const ISSUE_REF_PATTERNS = [
+  /\b(?:ref|refs|references|close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)\b/gi,
+  /(?:원본\s*이슈|관련\s*이슈|상위\s*이슈|연결\s*이슈)\s*[:：]?\s*(?:https?:\/\/github\.com\/[^\s]+\/issues\/)?#?(\d+)/g,
+];
+
+export function extractLinkedIssueNumbers(body: unknown): number[] {
+  if (typeof body !== "string") return [];
+  const nums = new Set<number>();
+  for (const re of ISSUE_REF_PATTERNS) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(body))) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n > 0) nums.add(n);
+    }
+  }
+  return Array.from(nums);
+}
+
 // ---------------------------------------------------------------------------
 // Status resolution
 // ---------------------------------------------------------------------------
@@ -190,6 +229,7 @@ export type GitHubCommentInput = {
   updated_at?: string | null;
   html_url?: string | null;
   user?: { login?: string | null } | null;
+  author_association?: string | null;
 };
 
 export type ResolvedGitHubStatus = {
@@ -203,8 +243,57 @@ export type ResolvedGitHubStatus = {
   effectiveMarkers: number;
   staleShaMarkers: number;
   ignoredNoticeMarkers: number;
+  ignoredUntrustedMarkers: number;
+  ignoredBusinessIdMarkers: number;
+  ignoredHandoffMarkers: number;
   pendingFinalApproval: boolean;
 };
+
+// Privileged transitions require a trusted author AND (when the item declares an 업무 ID)
+// an explicit matching 업무 ID. QA_READY / WORK_STARTED / WORK_REQUEST may be posted by a
+// developer agent account, so they are not gated on repo-owner authorship.
+const PRIVILEGED_AUTHOR_MARKERS: ReadonlySet<GitHubMarkerTag> = new Set<GitHubMarkerTag>([
+  "QA_PASS",
+  "QA_HOLD",
+  "OWNER_APPROVED",
+  "FINAL_APPROVED",
+  "WORK_COMPLETED",
+]);
+
+/**
+ * Author trust rule for privileged transitions: the comment author must be the repo owner,
+ * either by login equality (case-insensitive, from allowlisted owner/repo) or by GitHub's
+ * author_association === 'OWNER'. Explicitly rejected: NONE, CONTRIBUTOR, FIRST_TIME_CONTRIBUTOR,
+ * FIRST_TIMER, MEMBER, COLLABORATOR, MANNEQUIN, missing/unknown user — ambiguous authors never
+ * promote a task to QA_PASS / OWNER_APPROVED / 완료.
+ */
+export function isTrustedAuthor(comment: GitHubCommentInput | null | undefined, repo: string): boolean {
+  if (!comment) return false;
+  const assoc = typeof comment.author_association === "string" ? comment.author_association.trim().toUpperCase() : "";
+  if (assoc === "OWNER") return true;
+  const login = comment.user && typeof comment.user.login === "string" ? comment.user.login.trim().toLowerCase() : "";
+  const owner = repo.split("/")[0]?.trim().toLowerCase() ?? "";
+  return !!login && !!owner && login === owner;
+}
+
+/**
+ * Extracts handoff (QA_READY) comment IDs referenced by a QA_PASS/QA_HOLD comment.
+ * Supports labels such as `인계 ID:`, `인계 GitHub 댓글 ID:`, `인계 댓글 ID:`, `인계:`, `인계 URL: ...#issuecomment-N`
+ * and `handoff id:`/`handoff:`. UUID-shaped report IDs (e.g. 34c3d2c0-...) are not comment IDs.
+ */
+export function extractHandoffCommentIds(text: unknown): string[] {
+  if (typeof text !== "string") return [];
+  const ids = new Set<string>();
+  const patterns = [
+    /(?:인계(?:\s*(?:GitHub\s*)?(?:댓글|코멘트))?(?:\s*(?:ID|id|번호))?(?:\s*(?:URL|url))?|handoff(?:\s*(?:comment|댓글))?(?:\s*(?:id|ID|번호))?)\s*[:：=#]\s*(?:(?:https?:\/\/)?\S*#issuecomment-)?(\d{2,})(?![0-9A-Za-z-])/gi,
+    /(?:인계(?:\s*(?:GitHub\s*)?(?:댓글|코멘트))?\s*(?:ID|id|번호|URL|url)|handoff\s*(?:comment\s*)?(?:id|ID|comment_id))\s*[:：=#]?\s*(?:(?:https?:\/\/)?\S*#issuecomment-)?(\d{2,})(?![0-9A-Za-z-])/gi,
+  ];
+  for (const re of patterns) {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text))) ids.add(m[1]);
+  }
+  return Array.from(ids);
+}
 
 function commentTime(c: GitHubCommentInput): number {
   const t = c.created_at ? Date.parse(c.created_at) : NaN;
@@ -236,6 +325,43 @@ type EffectiveEvent = {
   body: string;
 };
 
+function deriveItemBusinessId(body: string | null | undefined, ordered: readonly GitHubCommentInput[], repo: string): string | null {
+  const fromBody = extractBusinessId(body);
+  if (fromBody) return fromBody;
+  // Prefer the most recent non-privileged marker comment (e.g. QA_READY / WORK_STARTED): its
+  // 업무 ID defines the item's current round and a later QA_PASS/FINAL_APPROVED with a different
+  // 업무 ID cannot hijack the item's identity.
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const c = ordered[i];
+    if (isCrossRepoNotice(c.body, repo)) continue;
+    const m = extractLeadingMarker(c.body);
+    if (!m || PRIVILEGED_AUTHOR_MARKERS.has(m.tag)) continue;
+    const id = extractBusinessId(c.body);
+    if (id) return id;
+  }
+  // Fallback: majority 업무 ID across non-cross-repo comments; tie → earliest occurrence.
+  const counts = new Map<string, { count: number; first: number }>();
+  ordered.forEach((c, i) => {
+    if (isCrossRepoNotice(c.body, repo)) return;
+    const id = extractBusinessId(c.body);
+    if (!id) return;
+    const prev = counts.get(id);
+    if (prev) prev.count++;
+    else counts.set(id, { count: 1, first: i });
+  });
+  let best: string | null = null;
+  let bestCount = 0;
+  let bestFirst = Infinity;
+  for (const [id, v] of counts) {
+    if (v.count > bestCount || (v.count === bestCount && v.first < bestFirst)) {
+      best = id;
+      bestCount = v.count;
+      bestFirst = v.first;
+    }
+  }
+  return best;
+}
+
 export function resolveGitHubStatus(input: {
   repo: string;
   headSha?: string | null;
@@ -248,6 +374,14 @@ export function resolveGitHubStatus(input: {
   const effective: EffectiveEvent[] = [];
   let staleShaMarkers = 0;
   let ignoredNoticeMarkers = 0;
+  let ignoredUntrustedMarkers = 0;
+  let ignoredBusinessIdMarkers = 0;
+  let ignoredHandoffMarkers = 0;
+  let latestReadyId: string | null = null;
+
+  // Business ID: issue/PR body first, otherwise the most recent non-privileged marker comment's
+  // 업무 ID, otherwise the majority 업무 ID in non-cross-repo comments. Never from titles.
+  const businessId = deriveItemBusinessId(input.body, ordered, repo);
 
   for (const c of ordered) {
     const marker = extractLeadingMarker(c.body);
@@ -257,8 +391,12 @@ export function resolveGitHubStatus(input: {
       ignoredNoticeMarkers++;
       continue;
     }
+    if (PRIVILEGED_AUTHOR_MARKERS.has(marker.tag) && !isTrustedAuthor(c, repo)) {
+      ignoredUntrustedMarkers++;
+      continue;
+    }
     const sha = extractHeadSha(body);
-    const businessId = extractBusinessId(body);
+    const markerBusinessId = extractBusinessId(body);
     if (SHA_BOUND_MARKERS.has(marker.tag)) {
       // Strict: a QA/final marker only applies to the CURRENT HEAD SHA. A stale-SHA comment
       // never overrides newer state, and an issue without a HEAD cannot satisfy it.
@@ -267,26 +405,39 @@ export function resolveGitHubStatus(input: {
         continue;
       }
     }
+    if (businessId) {
+      // Any marker that names another 업무 ID is ignored for this item. SHA-bound and privileged
+      // markers must also carry the exact 업무 ID instead of relying on an ambiguous link.
+      if (markerBusinessId && markerBusinessId !== businessId) {
+        ignoredBusinessIdMarkers++;
+        continue;
+      }
+      if (!markerBusinessId && (SHA_BOUND_MARKERS.has(marker.tag) || PRIVILEGED_AUTHOR_MARKERS.has(marker.tag))) {
+        ignoredBusinessIdMarkers++;
+        continue;
+      }
+    }
+    if (marker.tag === "QA_PASS" || marker.tag === "QA_HOLD") {
+      // When the verdict references a handoff comment ID it must point at the newest valid
+      // [QA_READY] comment of this item (current HEAD + same 업무 ID), otherwise ignore it.
+      const handoffIds = extractHandoffCommentIds(body);
+      if (handoffIds.length > 0) {
+        if (!latestReadyId || handoffIds.some((id) => id !== latestReadyId)) {
+          ignoredHandoffMarkers++;
+          continue;
+        }
+      }
+    }
+    const commentId = c.id === undefined || c.id === null ? null : String(c.id);
     effective.push({
       tag: marker.tag,
-      commentId: c.id === undefined || c.id === null ? null : String(c.id),
+      commentId,
       at: c.created_at ?? null,
       sha,
-      businessId,
+      businessId: markerBusinessId,
       body,
     });
-  }
-
-  // Business ID: issue/PR body first, otherwise the most recent comment that is not a cross-repo
-  // notice (markers included or not). Never derived from titles or fuzzy matching.
-  let businessId = extractBusinessId(input.body);
-  if (!businessId) {
-    for (let i = ordered.length - 1; i >= 0; i--) {
-      const b = ordered[i].body;
-      if (isCrossRepoNotice(b, repo)) continue;
-      businessId = extractBusinessId(b);
-      if (businessId) break;
-    }
+    if (marker.tag === "QA_READY") latestReadyId = commentId;
   }
 
   type StateEvent = { status: GitHubStatus; note: string; tag: GitHubMarkerTag; commentId: string | null; at: string | null };
@@ -340,6 +491,9 @@ export function resolveGitHubStatus(input: {
       effectiveMarkers: effective.length,
       staleShaMarkers,
       ignoredNoticeMarkers,
+      ignoredUntrustedMarkers,
+      ignoredBusinessIdMarkers,
+      ignoredHandoffMarkers,
       pendingFinalApproval: false,
     };
   }
@@ -357,6 +511,9 @@ export function resolveGitHubStatus(input: {
     effectiveMarkers: effective.length,
     staleShaMarkers,
     ignoredNoticeMarkers,
+    ignoredUntrustedMarkers,
+    ignoredBusinessIdMarkers,
+    ignoredHandoffMarkers,
     pendingFinalApproval: !!finalApproval || !!completion,
   };
 }
@@ -429,6 +586,41 @@ export function githubTaskToReport(task: GitHubTask): GitHubReportView {
   };
 }
 
+// Canonical entry selection when linked issue/PR entries share an 업무 ID or explicit issue ref.
+// Uses ONLY valid explicit marker timestamps (never raw updated_at of plain comments).
+// A PR's active explicit QA/final marker (QA_READY/QA_PASS/HOLD/완료) is canonical over a
+// parent issue's pre-QA marker (WORK_REQUEST/OWNER_APPROVED/WORK_STARTED), so a late plain or
+// WORK_STARTED comment on issue #7 can never regress PR #8's HOLD back to 진행중.
+const TASK_STATUS_RANK: Record<GitHubStatus, number> = { 대기: 0, 진행중: 1, "QA 검증중": 2, HOLD: 3, 완료: 4 };
+
+function markerTimeMs(task: GitHubTask): number {
+  const t = task.markerAt ? Date.parse(task.markerAt) : NaN;
+  return Number.isFinite(t) ? t : 0;
+}
+
+export function compareCanonicalTasks(a: GitHubTask, b: GitHubTask): number {
+  const qaA = TASK_STATUS_RANK[a.status] >= 2;
+  const qaB = TASK_STATUS_RANK[b.status] >= 2;
+  if (qaA !== qaB) {
+    const qa = qaA ? a : b;
+    const pre = qaA ? b : a;
+    if (qa.kind === "pull") return qa === a ? -1 : 1;
+    if (markerTimeMs(qa) >= markerTimeMs(pre)) return qa === a ? -1 : 1;
+    return pre === a ? -1 : 1;
+  }
+  const ta = markerTimeMs(a);
+  const tb = markerTimeMs(b);
+  if (ta !== tb) return tb - ta;
+  if (a.kind !== b.kind) return a.kind === "pull" ? -1 : 1;
+  const ra = TASK_STATUS_RANK[a.status] ?? 0;
+  const rb = TASK_STATUS_RANK[b.status] ?? 0;
+  if (ra !== rb) return rb - ra;
+  const ca = Number(a.markerCommentId || 0);
+  const cb = Number(b.markerCommentId || 0);
+  if (ca !== cb) return cb - ca;
+  return a.key.localeCompare(b.key);
+}
+
 export type GitHubSyncStatus = "ok" | "rate_limited" | "offline" | "error";
 
 export type GitHubRateInfo = { limit: number | null; remaining: number | null; resetAt: string | null };
@@ -463,6 +655,7 @@ type GhIssue = {
   pull_request?: unknown;
 };
 type GhPull = { number: number; draft?: boolean; head?: { sha?: string } | null; updated_at?: string };
+type GhClosedPull = GhIssue & { draft?: boolean; merged_at?: string | null; head?: { sha?: string } | null };
 type GhComment = GitHubCommentInput & { id: number; created_at: string };
 
 type CachedEntry = { etag: string; body: unknown };
@@ -753,7 +946,21 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
       return normalizeComments(collected) as GhComment[];
     };
 
+    const fetchSinglePageComments = async (repo: GitHubRepo, number: number): Promise<GhComment[]> => {
+      const res = await getJson(githubApiUrl(repo, `/issues/${number}/comments?per_page=${COMMENTS_PER_PAGE}&page=1`));
+      const collected: GhComment[] = [];
+      if (Array.isArray(res.body)) for (const c of res.body) if (c && typeof c === "object") collected.push(c as GhComment);
+      return normalizeComments(collected) as GhComment[];
+    };
+
+    const fetchClosedPulls = async (repo: GitHubRepo): Promise<GhClosedPull[]> => {
+      // Bounded single page: at most CLOSED_PULLS_PER_PAGE most recently updated closed PRs per repo.
+      const res = await getJson(githubApiUrl(repo, `/pulls?state=closed&sort=updated&direction=desc&per_page=${CLOSED_PULLS_PER_PAGE}&page=1`));
+      return Array.isArray(res.body) ? (res.body as GhClosedPull[]) : [];
+    };
+
     const tasksByKey = new Map<string, GitHubTask>();
+    const explicitIssueRefs = new Map<string, number[]>();
     let skippedUnmarked = 0;
 
     for (const repoValue of repoList) {
@@ -792,10 +999,14 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
         ];
         if (resolved.staleShaMarkers > 0) lines.push(`무시된 이전 SHA 표지: ${resolved.staleShaMarkers}건 (현재 HEAD와 불일치)`);
         if (resolved.ignoredNoticeMarkers > 0) lines.push(`무시된 다른 저장소 공지 표지: ${resolved.ignoredNoticeMarkers}건`);
+        if (resolved.ignoredUntrustedMarkers > 0) lines.push(`무시된 비신뢰 작성자 표지: ${resolved.ignoredUntrustedMarkers}건 (저장소 오너 아님)`);
+        if (resolved.ignoredBusinessIdMarkers > 0) lines.push(`무시된 업무 ID 불일치·미연결 표지: ${resolved.ignoredBusinessIdMarkers}건`);
+        if (resolved.ignoredHandoffMarkers > 0) lines.push(`무시된 인계 댓글 ID 불일치 표지: ${resolved.ignoredHandoffMarkers}건`);
         lines.push(`최근 업데이트: ${issue.updated_at}`, `원문: ${issue.html_url}`, "", "이슈 본문:", excerpt(issue.body) || "(본문 없음)");
         const title = issue.title.trim();
-        tasksByKey.set(`${repo}#${issue.number}`, {
-          key: `${repo}#${issue.number}`,
+        const key = `${repo}#${issue.number}`;
+        tasksByKey.set(key, {
+          key,
           repo,
           number: issue.number,
           kind: isPull ? "pull" : "issue",
@@ -818,27 +1029,120 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
           latestCommentAt: latest?.created_at ?? null,
           staleShaMarkers: resolved.staleShaMarkers,
         });
+        if (isPull) {
+          const refs = extractLinkedIssueNumbers(issue.body);
+          if (refs.length) explicitIssueRefs.set(key, refs);
+        }
+      }
+
+      // Bounded closed-PR scan: surface ONLY closed/merged PRs that carry BOTH trusted explicit
+      // [FINAL_APPROVED] and [WORK_COMPLETED] on the same 업무 ID + matching HEAD SHA.
+      // closed/merged alone never becomes 완료, and comments fetch is a single page per PR.
+      const closedRaw = await fetchClosedPulls(repo);
+      const closedSeen = new Set<number>();
+      for (const pr of closedRaw) {
+        if (!pr || typeof pr.number !== "number" || typeof pr.title !== "string") continue;
+        if (closedSeen.has(pr.number) || tasksByKey.has(`${repo}#${pr.number}`)) continue;
+        closedSeen.add(pr.number);
+        const headSha = typeof pr.head?.sha === "string" && /^[0-9a-f]{40}$/i.test(pr.head.sha) ? pr.head.sha.toLowerCase() : null;
+        if (!headSha) continue;
+        const comments = await fetchSinglePageComments(repo, pr.number);
+        const resolved = resolveGitHubStatus({ repo, headSha, body: pr.body, comments });
+        if (!resolved || resolved.status !== "완료") continue;
+        const latest = comments.length ? comments[comments.length - 1] : null;
+        const key = `${repo}#${pr.number}`;
+        const merged = !!pr.merged_at;
+        const stateLabel = merged ? "MERGED" : String(pr.state || "closed").toUpperCase();
+        const lines: string[] = [
+          `${repo} · Pull Request #${pr.number} (${stateLabel})`,
+          `업무 ID: ${resolved.businessId ?? "표기 없음"}`,
+          `현재 HEAD: ${resolved.headSha ?? "없음"}`,
+          `상태 표지: [${resolved.marker}]${resolved.markerAt ? " · " + resolved.markerAt : ""}`,
+          "완료 근거: 신뢰된 작성자의 [FINAL_APPROVED] + [WORK_COMPLETED] (동일 업무 ID · 현재 HEAD 일치)",
+        ];
+        if (resolved.staleShaMarkers > 0) lines.push(`무시된 이전 SHA 표지: ${resolved.staleShaMarkers}건 (현재 HEAD와 불일치)`);
+        if (resolved.ignoredNoticeMarkers > 0) lines.push(`무시된 다른 저장소 공지 표지: ${resolved.ignoredNoticeMarkers}건`);
+        if (resolved.ignoredUntrustedMarkers > 0) lines.push(`무시된 비신뢰 작성자 표지: ${resolved.ignoredUntrustedMarkers}건 (저장소 오너 아님)`);
+        if (resolved.ignoredBusinessIdMarkers > 0) lines.push(`무시된 업무 ID 불일치·미연결 표지: ${resolved.ignoredBusinessIdMarkers}건`);
+        lines.push(`최근 업데이트: ${pr.updated_at ?? pr.created_at ?? ""}`, `원문: ${pr.html_url ?? `https://github.com/${repo}/pull/${pr.number}`}`, "", "PR 본문:", excerpt(pr.body) || "(본문 없음)");
+        tasksByKey.set(key, {
+          key,
+          repo,
+          number: pr.number,
+          kind: "pull",
+          title: pr.title.trim(),
+          url: pr.html_url ?? `https://github.com/${repo}/pull/${pr.number}`,
+          state: "closed",
+          draft: false,
+          status: resolved.status,
+          statusNote: resolved.note,
+          marker: resolved.marker,
+          markerCommentId: resolved.markerCommentId,
+          markerAt: resolved.markerAt,
+          businessId: resolved.businessId,
+          headSha: resolved.headSha,
+          author: pr.user?.login ?? "",
+          createdAt: pr.created_at ?? pr.updated_at ?? "",
+          updatedAt: pr.updated_at ?? pr.created_at ?? "",
+          detail: lines.join("\n"),
+          latestCommentId: latest ? String(latest.id) : null,
+          latestCommentAt: latest?.created_at ?? null,
+          staleShaMarkers: resolved.staleShaMarkers,
+        });
+        const refs = extractLinkedIssueNumbers(pr.body);
+        if (refs.length) explicitIssueRefs.set(key, refs);
       }
     }
 
-    // Deduplicate: canonical repo#number and exact 업무 ID (never similar titles).
+    // Deduplicate linked issue/PR entries sharing an exact 업무 ID or an explicit issue reference.
+    // Canonical choice is based ONLY on valid explicit marker timestamps/priority (never plain
+    // comment updated_at). Never similar titles.
+    const allTasks = Array.from(tasksByKey.values());
+    const parent = allTasks.map((_, i) => i);
+    const findRoot = (i: number): number => {
+      let x = i;
+      while (parent[x] !== x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+      }
+      return x;
+    };
+    const union = (a: number, b: number) => {
+      const ra = findRoot(a), rb = findRoot(b);
+      if (ra !== rb) parent[rb] = ra;
+    };
+    const indexByKey = new Map<string, number>();
+    allTasks.forEach((t, i) => indexByKey.set(t.key, i));
+    const firstByBusinessId = new Map<string, number>();
+    allTasks.forEach((t, i) => {
+      if (!t.businessId) return;
+      const prev = firstByBusinessId.get(t.businessId);
+      if (prev === undefined) firstByBusinessId.set(t.businessId, i);
+      else union(prev, i);
+    });
+    allTasks.forEach((t, i) => {
+      if (t.kind !== "pull") return;
+      for (const n of explicitIssueRefs.get(t.key) ?? []) {
+        const j = indexByKey.get(`${t.repo}#${n}`);
+        if (j !== undefined) union(i, j);
+      }
+    });
+    const taskGroups = new Map<number, GitHubTask[]>();
+    allTasks.forEach((t, i) => {
+      const r = findRoot(i);
+      const g = taskGroups.get(r);
+      if (g) g.push(t);
+      else taskGroups.set(r, [t]);
+    });
     let deduped = 0;
-    const byBusinessId = new Map<string, GitHubTask>();
-    for (const task of tasksByKey.values()) {
-      if (!task.businessId) continue;
-      const prev = byBusinessId.get(task.businessId);
-      if (!prev) {
-        byBusinessId.set(task.businessId, task);
-        continue;
-      }
-      deduped++;
-      const keep = Date.parse(task.updatedAt) > Date.parse(prev.updatedAt) ? task : prev;
-      const drop = keep === task ? prev : task;
-      byBusinessId.set(task.businessId, keep);
-      tasksByKey.delete(drop.key);
+    const kept: GitHubTask[] = [];
+    for (const group of taskGroups.values()) {
+      group.sort(compareCanonicalTasks);
+      kept.push(group[0]);
+      deduped += group.length - 1;
     }
 
-    const tasks = Array.from(tasksByKey.values()).sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    const tasks = kept.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     const fetchedAt = new Date(now()).toISOString();
     cache.snapshot = { tasks, fetchedAt, skippedUnmarked, deduped };
     cache.blockedUntil = 0;
