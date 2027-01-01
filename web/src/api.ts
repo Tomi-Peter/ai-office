@@ -87,6 +87,6 @@ export async function deleteReport(id:string):Promise<{ok:true;id:string}>{
  if(typeof deletedId!=="string"||deletedId.toLowerCase()!==target)throw new ReportDeleteError("ambiguous","삭제된 보고서 ID가 요청과 달라 삭제를 확정하지 않았습니다. 목록을 새로고침해 확인해 주세요.");
  return {ok:true,id:deletedId};
 }
-// Re-exported so callers that only import the API layer still get the synced 6-status list
+// Re-exported so callers that only import the API layer still get the synced 5-status list
 // and the shared transition authority validator.
 export {REPORT_STATUS_VALUES,isReportStatus,REPORT_STATUS_META,statusTone,statusLabel,isOwnerOnlyStatus,isQaPassDeclaration,canSetReportStatus,assertStatusAuthority,StatusAuthorityError,statusSourceLabel,actorKindLabel,STATUS_AUTHORITY_NOTE} from "./statuses";

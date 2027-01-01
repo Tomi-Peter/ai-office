@@ -282,8 +282,9 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 .reportList .empty p{overflow-wrap:anywhere;max-width:100%}
 .msgMeta strong,.recipient{overflow-wrap:anywhere}
 
-/* 6 stat tiles (전체 + 5 statuses: 대기 · 진행중 · QA 검증중 · HOLD · 완료) in a 3×2 grid
-   on narrow screens and a single 6-column row at ≥740px. Legacy '내 차례' rows count in HOLD. */
+/* PR #8 5-status screen contract: 6 stat tiles (전체 + 대기·진행중·QA 검증중·HOLD·완료) in a
+   2-row 3+3 grid on narrow screens and a single 6-column row at ≥740px. Legacy DB '내 차례'
+   rows are aggregated into HOLD; no 6th status tile is rendered. */
 .stats.opt-grid{display:grid;gap:8px}
 .stats.opt-grid .stat{flex-direction:column;justify-content:center;align-items:center;text-align:center;padding:11px 4px;min-width:0;border-radius:12px}
 .stats.opt-grid .statIcon{width:28px;height:28px;border-radius:8px}
@@ -297,8 +298,8 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 }
 @media(max-width:739.98px){
  .statsArea{margin-bottom:9px}
- .stats.opt-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
- .stats.opt-grid .stat{gap:3px;padding:8px 2px;border-radius:11px}
+ .stats.opt-grid{grid-template-columns:repeat(12,minmax(0,1fr));gap:7px}
+ .stats.opt-grid .stat{grid-column:span 4;gap:3px;padding:8px 2px;border-radius:11px}
  .stats.opt-grid .statIcon{width:26px;height:26px}
  .stats.opt-grid .statIcon svg{width:15px;height:15px}
  .stats.opt-grid .stat>div{gap:0}
@@ -332,3 +333,9 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 .statusHistoryNote{margin:0;font-size:11.5px;line-height:1.5;color:#94a4be;overflow-wrap:anywhere}
 @media(max-height:480px){.statusHistory{max-height:28dvh;padding:7px 10px;gap:4px}}
 
+
+/* GitHub read-only source (Issue #7): read-only badge, source info and external link in the detail modal. */
+.githubReadOnly{margin-right:auto;font-size:12px;font-weight:650;color:#a8b6cf;white-space:nowrap}
+.githubSource .ghFlag{background:#1b2f4a;border-color:#3a5a86;color:#a9c9ff}
+.githubOpen{text-decoration:none;min-height:44px}
+@media(max-width:360px){.githubReadOnly{font-size:11px}}
