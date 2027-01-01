@@ -1,8 +1,9 @@
+import Metaverse from "./Metaverse";
 import {getOffice,writeOffice,deleteReport} from "./api";
 import {fetchGitHubTasks,githubTaskToReport,GITHUB_POLL_INTERVAL_MS,extractBusinessId} from "./githubSource";
 import {UI_STATUS_META,UI_STATUS_VALUES,displayStatus,statusTone,statusLabel,normalizeReportStatus,STATUS_AUTHORITY_NOTE,statusSourceLabel,actorKindLabel} from "./statuses";
 import {useEffect,useRef,useState} from "react";
-import {Bot,ClipboardList,Users,RefreshCw,Search,Plus,ShieldCheck,Copy,X,Check,CheckCircle,Link2,Menu,Maximize2,AlertCircle,Trash2,Hourglass,CirclePlay,OctagonAlert,RotateCcw} from "lucide-react";
+import {Bot,ClipboardList,Users,RefreshCw,Search,Plus,ShieldCheck,Copy,X,Check,CheckCircle,Link2,Menu,Maximize2,AlertCircle,Trash2,Hourglass,CirclePlay,OctagonAlert,RotateCcw,Building2} from "lucide-react";
 
 type StatusHistoryEntry={from_status?:string|null;to_status:string;actor_kind?:string|null;actor?:string|null;basis?:string|null;created_at?:string|null};
 type Report={id:string;agent:string;department:string;status:string;rawStatus?:string;summary:string;detail:string|null;created_at:string;
@@ -14,8 +15,8 @@ type Agent={id:string;name:string;department:string;active:boolean;created_at:st
 type Key={name:string;department:string;token:string;apikey:string;url:string};
 type IconComponent=typeof ClipboardList;
 type StatItem={key:string;label:string;count:number;Icon:IconComponent;tone:string};
-type Tab="reports"|"agents";
-const title={reports:"업무 보고",agents:"에이전트 연결"};
+type Tab="reports"|"agents"|"office";
+const title={office:"가상 사무실",reports:"업무 보고",agents:"에이전트 연결"};
 const fmt=(s:string)=>new Intl.DateTimeFormat("ko-KR",{timeZone:"Asia/Seoul",month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false}).format(new Date(s));
 const safeFmt=(s?:string|null)=>s&&!Number.isNaN(new Date(s).getTime())?fmt(s):"";
 const statusBadgeClass=(s:string)=>"status s-"+statusTone(s);
@@ -140,7 +141,7 @@ function ReportDetailModal({report,onClose,onDeleted}:{report:Report;onClose:()=
  </>;
 }
 export default function Office({onLogout}:{onLogout:()=>void}){
- const [tab,setTab]=useState<Tab>("reports"),[reports,setReports]=useState<Report[]>([]),[agents,setAgents]=useState<Agent[]>([]);
+ const [tab,setTab]=useState<Tab>(()=>new URLSearchParams(location.search).get("view")==="office"?"office":"reports"),[reports,setReports]=useState<Report[]>([]),[agents,setAgents]=useState<Agent[]>([]);
  const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(false),[errors,setErrors]=useState<Record<string,string>>({}),[last,setLast]=useState<Date|null>(null);
  const [ghTasks,setGhTasks]=useState<Report[]>([]);
  const [ghSync,setGhSync]=useState<{status:"idle"|"ok"|"rate_limited"|"offline"|"error";message:string;fetchedAt:string|null;stale:boolean;skippedUnmarked:number;retryAt:string|null}>({status:"idle",message:"",fetchedAt:null,stale:false,skippedUnmarked:0,retryAt:null});
@@ -185,7 +186,7 @@ export default function Office({onLogout}:{onLogout:()=>void}){
   showToast("보고서를 삭제했습니다.");
   refresh();
  }
- function navigate(next:Tab){setTab(next);setQ("");setFilter("전체");setMobile(false);setNotice("")}
+ function navigate(next:Tab){const url=new URL(location.href);if(next==="office")url.searchParams.set("view","office");else url.searchParams.delete("view");history.replaceState(null,"",url);setTab(next);setQ("");setFilter("전체");setMobile(false);setNotice("")}
  async function write(path:string,data:unknown){
   if(submitting.current)return null;submitting.current=true;setBusy(true);setNotice("");
   try{const d=await writeOffice(path,data) as {ok?:boolean;error?:string}&Partial<Key>;if(!d.ok)throw new Error(d.error||"저장 실패");await refresh();return d;}
@@ -227,19 +228,20 @@ POST는 Prefer: return=minimal 헤더를 사용합니다. HTTP 2xx 응답만 성
  const lastSync=[last?last.toISOString():null,ghSync.fetchedAt].filter(Boolean).sort().pop()??null;
  const ghNextPoll=ghNextPollAt.current>Date.now()?new Date(ghNextPollAt.current).toISOString():null;
  const health=!loaded?"연결 중":anyError?"연결 확인 필요":"연결됨"; return <div className="shell">
-  <aside className={"sidebar "+(mobile?"show":"")}>
+  <aside className={"sidebar "+(mobile?"show":"")} inert={!mobile}>
    <div className="brand"><div className="brandmark"><Bot size={27}/></div><div><strong>AI Office</strong><span>개인 워크스페이스</span></div></div>
    <div className="navLabel">워크스페이스</div>
-   <nav>{(Object.keys(title) as Tab[]).map(t=>{const Icon=t==="reports"?ClipboardList:Users;return <button key={t} className={"navButton "+(tab===t?"active":"")} onClick={()=>navigate(t)}><Icon size={19}/><span>{title[t]}</span>{t==="reports"&&allReports.length>0&&<em>{allReports.length}</em>}</button>})}</nav>   <div className="sideBottom"><ShieldCheck size={17}/><span>비공개 오피스<br/><small>소유자 전용</small></span><button className="smallIcon logout" onClick={onLogout} aria-label="로그아웃">로그아웃</button></div>
+   <nav>{(Object.keys(title) as Tab[]).map(t=>{const Icon=t==="reports"?ClipboardList:t==="office"?Building2:Users;return <button key={t} className={"navButton "+(tab===t?"active":"")} aria-current={tab===t?"page":undefined} onClick={()=>navigate(t)}><Icon size={19}/><span>{title[t]}</span>{t==="reports"&&allReports.length>0&&<em>{allReports.length}</em>}</button>})}</nav>   <div className="sideBottom"><ShieldCheck size={17}/><span>비공개 오피스<br/><small>소유자 전용</small></span><button className="smallIcon logout" onClick={onLogout} aria-label="로그아웃">로그아웃</button></div>
   </aside>
   {mobile&&<button className="scrim" aria-label="메뉴 닫기" onClick={()=>setMobile(false)}/>}
   <main className="workspace">
    <header className="topbar"><button className="mobileMenu smallIcon" onClick={()=>setMobile(!mobile)} aria-label="메뉴" aria-expanded={mobile}><Menu/></button><div className="breadcrumbs">AI Office <span>/</span> <b>{title[tab]}</b></div><div className="topRight"><span className={"health "+(anyError?"bad":"")}><i/><span className="healthText">{health}</span></span><AppButton className="refresh" onClick={refreshAll} disabled={loading}><RefreshCw size={17} className={loading?"spin":""}/><span>새로고침</span></AppButton></div></header>
    <div className="mainContent">
-    <div className="heading"><div><h1>{title[tab]}</h1><p>{tab==="reports"?"에이전트의 진행 상황과 업무 완료를 확인하세요.":"에이전트를 등록하고 각자의 전용 API 키로 연결하세요."}</p></div>{tab==="agents"&&<AppButton className="primary" onClick={()=>{setName("");setDepartment("");setModal("agent")}}><Plus size={18}/> 에이전트 등록</AppButton>}</div>
+    <div className="heading"><div><h1>{title[tab]}</h1><p>{tab==="office"?"도트 사무실에서 팀과 프로젝트 현황을 확인하세요.":tab==="reports"?"에이전트의 진행 상황과 업무 완료를 확인하세요.":"에이전트를 등록하고 각자의 전용 API 키로 연결하세요."}</p></div>{tab==="agents"&&<AppButton className="primary" onClick={()=>{setName("");setDepartment("");setModal("agent")}}><Plus size={18}/> 에이전트 등록</AppButton>}</div>
     {sectionError&&<div className="alert" role="alert"><AlertCircle size={19}/><span>{sectionError}{loaded&&last?" · 기존 데이터가 표시될 수 있습니다.":""}</span><button onClick={refreshAll}>다시 시도</button></div>}
-    {ghBad&&<div className="alert" role="alert"><AlertCircle size={19}/><span>{ghMessage}</span><button onClick={refreshAll}>다시 시도</button></div>}
+    {ghBad&&tab!=="office"&&<div className="alert" role="alert"><AlertCircle size={19}/><span>{ghMessage}</span><button onClick={refreshAll}>다시 시도</button></div>}
     {notice&&<div className="notice" role="status">{notice}<button className="smallIcon" onClick={()=>setNotice("")}><X size={16}/></button></div>}
+    {tab==="office"&&<Metaverse tasks={ghTasks} sync={ghSync} onBack={()=>navigate("reports")}/>}
     {tab==="reports"&&<>
      <div className="statsArea">
       <div className="stats opt-grid" aria-label="상태별 업무 보고 건수">{statItems.map(renderStat)}</div>
@@ -258,3 +260,4 @@ POST는 Prefer: return=minimal 헤더를 사용합니다. HTTP 2xx 응답만 성
   {toast&&<div className="toast" role="status"><CheckCircle size={17} aria-hidden="true"/><span>{toast}</span></div>}
  </div>
 }
+
