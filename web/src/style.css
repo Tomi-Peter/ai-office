@@ -333,3 +333,9 @@ footer{padding:12px 0 3px}.loginCard{padding:25px}.loginCard .btn{min-height:48p
 .statusHistoryNote{margin:0;font-size:11.5px;line-height:1.5;color:#94a4be;overflow-wrap:anywhere}
 @media(max-height:480px){.statusHistory{max-height:28dvh;padding:7px 10px;gap:4px}}
 
+
+/* GitHub read-only source (Issue #7): read-only badge, source info and external link in the detail modal. */
+.githubReadOnly{margin-right:auto;font-size:12px;font-weight:650;color:#a8b6cf;white-space:nowrap}
+.githubSource .ghFlag{background:#1b2f4a;border-color:#3a5a86;color:#a9c9ff}
+.githubOpen{text-decoration:none;min-height:44px}
+@media(max-width:360px){.githubReadOnly{font-size:11px}}

@@ -1,0 +1,606 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, resolve } from "node:path";
+
+import {
+  ALLOWED_GITHUB_REPOS,
+  QA_PASS_NOTE,
+  GITHUB_CACHE_KEY,
+  GITHUB_POLL_INTERVAL_MS,
+  GitHubSourceError,
+  isAllowedRepo,
+  assertAllowedRepo,
+  githubApiUrl,
+  extractLeadingMarker,
+  extractBusinessId,
+  extractHeadSha,
+  extractTargetRepo,
+  isCrossRepoNotice,
+  resolveGitHubStatus,
+  normalizeComments,
+  githubTaskToReport,
+  computeNextPollAllowedAt,
+  fetchGitHubTasks,
+} from "../.test-build/githubSource.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO = "Tomi-Peter/sword-rune";
+const REPO2 = "Tomi-Peter/ai-office";
+const SHA_A = "a".repeat(40);
+const SHA_B = "b".repeat(40);
+const SHA_C = "c".repeat(40);
+
+function issueUrl(repo, page = 1) {
+  return `https://api.github.com/repos/${repo}/issues?state=open&sort=updated&direction=desc&per_page=10&page=${page}`;
+}
+function pullsUrl(repo, page = 1) {
+  return `https://api.github.com/repos/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=10&page=${page}`;
+}
+function commentsUrl(repo, number, page = 1) {
+  return `https://api.github.com/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`;
+}
+
+function makeResponse(status, body, headers = {}) {
+  const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), String(v)]));
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (name) => lower[String(name).toLowerCase()] ?? null },
+    json: async () => body,
+  };
+}
+
+function makeFetch(routes) {
+  const calls = [];
+  const fn = async (url, init) => {
+    calls.push({ url, headers: { ...(init?.headers ?? {}) } });
+    const r = routes[url];
+    if (typeof r === "function") return r(url, init);
+    if (!r) throw new Error("unexpected request: " + url);
+    if (r.networkError) throw new Error("network down");
+    if (typeof r.body !== "undefined") return makeResponse(r.status ?? 200, r.body, r.headers ?? {});
+    return makeResponse(r.status ?? 200, r.body ?? null, r.headers ?? {});
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+function memStorage(initial = {}) {
+  const m = new Map(Object.entries(initial));
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => m.set(k, String(v)),
+    removeItem: (k) => m.delete(k),
+    _map: m,
+  };
+}
+
+function ghIssue(number, over = {}) {
+  return {
+    number,
+    title: `작업 ${number}`,
+    state: "open",
+    html_url: `https://github.com/${REPO}/issues/${number}`,
+    body: "",
+    created_at: "2027-01-01T00:00:00Z",
+    updated_at: new Date(Date.UTC(2027, 0, 1, 0, 60 - (number % 60))).toISOString(),
+    user: { login: "Tomi-Peter" },
+    comments: 0,
+    ...over,
+  };
+}
+function ghComment(id, body, createdAt = "2027-01-01T00:10:00Z") {
+  return { id, body, created_at: createdAt, updated_at: createdAt, html_url: `https://github.com/x/y/issues/1#issuecomment-${id}`, user: { login: "Tomi-Peter" } };
+}
+
+// ---------------------------------------------------------------------------
+// Allowlist
+// ---------------------------------------------------------------------------
+
+test("allowlist accepts exactly the two public repos and rejects any third repo", () => {
+  assert.deepEqual([...ALLOWED_GITHUB_REPOS], [REPO, REPO2]);
+  assert.equal(isAllowedRepo(REPO), true);
+  assert.equal(isAllowedRepo(REPO2), true);
+  assert.equal(isAllowedRepo("Tomi-Peter/sword-rune-2"), false);
+  assert.equal(isAllowedRepo("Tomi-Peter/sword-rune/extra"), false);
+  assert.equal(isAllowedRepo("someone/other"), false);
+  assert.equal(isAllowedRepo(""), false);
+  assert.throws(() => assertAllowedRepo("attacker/repo"), (e) => e instanceof GitHubSourceError && e.code === "repo_not_allowed");
+  assert.throws(() => githubApiUrl("attacker/repo", "/issues"), (e) => e instanceof GitHubSourceError && e.code === "repo_not_allowed");
+  assert.throws(() => githubApiUrl(REPO, "/../../attacker/repo/issues"), (e) => e.code === "repo_not_allowed");
+  assert.throws(() => githubApiUrl(REPO, "https://evil.example/x"), (e) => e.code === "repo_not_allowed");
+  assert.equal(githubApiUrl(REPO, "/issues?per_page=1"), `https://api.github.com/repos/${REPO}/issues?per_page=1`);
+});
+
+test("fetchGitHubTasks rejects a non-allowlisted repo without sending any request", async () => {
+  let called = 0;
+  const res = await fetchGitHubTasks({
+    repos: ["attacker/evil"],
+    fetchImpl: async () => {
+      called++;
+      return makeResponse(200, []);
+    },
+    storage: memStorage(),
+  });
+  assert.equal(called, 0);
+  assert.equal(res.ok, false);
+  assert.equal(res.status, "error");
+  assert.deepEqual(res.tasks, []);
+});
+
+// ---------------------------------------------------------------------------
+// Marker parsing & 5-status mapping
+// ---------------------------------------------------------------------------
+
+test("all explicit markers map to the standard 5 statuses (QA_PASS stays QA 검증중)", () => {
+  const withHead = (tag) => resolveGitHubStatus({ repo: REPO, headSha: SHA_A, comments: [ghComment(1, `[${tag}]\nHEAD: ${SHA_A}\n업무 ID: T-1`)] });
+
+  assert.equal(resolveGitHubStatus({ repo: REPO, headSha: SHA_A, comments: [ghComment(1, "[WORK_REQUEST]\n승인 범위: UI")] }).status, "대기");
+  assert.equal(resolveGitHubStatus({ repo: REPO, headSha: SHA_A, comments: [ghComment(1, "[OWNER_APPROVED] — 피클 즉시 착수")] }).status, "대기");
+  assert.equal(resolveGitHubStatus({ repo: REPO, headSha: SHA_A, comments: [ghComment(1, "[WORK_STARTED]\n수신 확인")] }).status, "진행중");
+
+  const ready = withHead("QA_READY");
+  assert.equal(ready.status, "QA 검증중");
+  assert.equal(ready.note, "");
+  assert.equal(ready.marker, "QA_READY");
+
+  const hold = withHead("QA_HOLD");
+  assert.equal(hold.status, "HOLD");
+
+  const pass = withHead("QA_PASS");
+  assert.equal(pass.status, "QA 검증중", "QA_PASS must never become 완료 or 대표 승인 대기 aggregation");
+  assert.equal(pass.note, QA_PASS_NOTE);
+  assert.equal(pass.note, "QA PASS (최종 승인 대기)");
+});
+
+test("only a leading marker counts: [QA_READY_TEST] and quoted mid-body markers are ignored", () => {
+  assert.equal(extractLeadingMarker("[QA_READY_TEST]\n시험"), null);
+  assert.equal(extractLeadingMarker("## 보고\n\n[QA_READY]\nHEAD: x"), null);
+  assert.equal(extractLeadingMarker("\n\n  [QA_HOLD] — 판정").tag, "QA_HOLD");
+  assert.equal(extractLeadingMarker("[WORK_STARTED]\n아래 인용:\n[QA_READY]\nHEAD: x").tag, "WORK_STARTED");
+  assert.equal(extractLeadingMarker("[QA_READY](https://example.com)"), null);
+  // A WORK_STARTED body quoting a QA_READY block stays 진행중.
+  const resolved = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_A,
+    comments: [ghComment(1, `[WORK_STARTED]\n수신\n\n[QA_READY]\n업무 ID: X\nHEAD: ${SHA_A}`)],
+  });
+  assert.equal(resolved.status, "진행중");
+  assert.equal(resolved.marker, "WORK_STARTED");
+});
+
+test("business ID and SHA extractors read explicit labels only", () => {
+  assert.equal(extractBusinessId("업무 ID: SWORD-RUNE-PR42-QA45-FIXES\nHEAD: x"), "SWORD-RUNE-PR42-QA45-FIXES");
+  assert.equal(extractBusinessId("업무ID：ABC-123"), "ABC-123");
+  assert.equal(extractBusinessId("제목만 있음"), null);
+  assert.equal(extractHeadSha(`HEAD SHA: ${SHA_B} (base: main)`), SHA_B);
+  assert.equal(extractHeadSha(`현재 HEAD: ${SHA_A}`), SHA_A);
+  assert.equal(extractHeadSha(`기준 HEAD: ${SHA_C} (PR #42)`), SHA_C);
+  assert.equal(extractHeadSha(`검증 대상: ${SHA_B} (현재 PR HEAD)`), SHA_B);
+  assert.equal(extractHeadSha("no sha here"), null);
+  assert.equal(extractTargetRepo("대상 저장소: https://github.com/Tomi-Peter/ai-office (별도)"), REPO2);
+  assert.equal(extractTargetRepo("대상 PR: https://github.com/Tomi-Peter/ai-office/pull/6"), REPO2);
+  assert.equal(isCrossRepoNotice("대상 저장소: https://github.com/Tomi-Peter/ai-office", REPO), true);
+  assert.equal(isCrossRepoNotice("대상 저장소: https://github.com/Tomi-Peter/sword-rune", REPO), false);
+});
+
+test("cross-repo OWNER_APPROVED notice on a PR does not hijack that PR status", () => {
+  const resolved = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_B,
+    comments: [
+      ghComment(1, `[QA_READY]\n업무 ID: SWORD-RUNE-PR42-QA45-FIXES\nHEAD: ${SHA_B}`, "2027-01-01T01:00:00Z"),
+      ghComment(2, `[QA_HOLD]\n업무 ID: SWORD-RUNE-PR42-QA45-FIXES\n현재 HEAD: ${SHA_B}`, "2027-01-01T02:00:00Z"),
+      ghComment(3, "[OWNER_APPROVED]\n업무 ID: AI-OFFICE-GITHUB-SOURCE-20270101\n대상 저장소: https://github.com/Tomi-Peter/ai-office", "2027-01-01T03:00:00Z"),
+    ],
+  });
+  assert.equal(resolved.status, "HOLD");
+  assert.equal(resolved.ignoredNoticeMarkers, 1);
+  assert.equal(resolved.businessId, "SWORD-RUNE-PR42-QA45-FIXES");
+});
+
+// ---------------------------------------------------------------------------
+// Stale SHA & inference prevention
+// ---------------------------------------------------------------------------
+
+test("stale SHA comment does not override current HEAD state", () => {
+  // QA_HOLD for old SHA must not override a fresh QA_READY on the current HEAD.
+  const freshReadyOldHold = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_B,
+    comments: [
+      ghComment(1, `[WORK_STARTED]`, "2027-01-01T00:01:00Z"),
+      ghComment(2, `[QA_READY]\nHEAD: ${SHA_B}`, "2027-01-01T00:02:00Z"),
+      ghComment(3, `[QA_HOLD]\nHEAD: ${SHA_A}`, "2027-01-01T00:03:00Z"),
+    ],
+  });
+  assert.equal(freshReadyOldHold.status, "QA 검증중");
+  assert.equal(freshReadyOldHold.staleShaMarkers, 1);
+
+  // Stale QA_READY for old SHA must not apply to a newer HEAD.
+  const newHeadOldReady = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_B,
+    comments: [
+      ghComment(1, `[WORK_STARTED]`, "2027-01-01T00:01:00Z"),
+      ghComment(2, `[QA_READY]\nHEAD: ${SHA_A}`, "2027-01-01T00:02:00Z"),
+    ],
+  });
+  assert.equal(newHeadOldReady.status, "진행중");
+  assert.equal(newHeadOldReady.staleShaMarkers, 1);
+
+  // Stale QA_PASS for old SHA must not produce the QA PASS note.
+  const stalePass = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_B,
+    comments: [ghComment(1, `[QA_PASS]\nHEAD: ${SHA_A}`, "2027-01-01T00:02:00Z")],
+  });
+  assert.equal(stalePass, null);
+});
+
+test("plain comments, closed state or merge alone never infer PASS or 완료", () => {
+  assert.equal(resolveGitHubStatus({ repo: REPO, headSha: SHA_A, comments: [ghComment(1, "QA PASS 완료했습니다 ✅ merged")] }), null);
+  assert.equal(
+    resolveGitHubStatus({ repo: REPO, headSha: SHA_A, comments: [ghComment(1, "본문\n[QA_PASS]\nHEAD: " + SHA_A)] }),
+    null,
+  );
+  assert.equal(resolveGitHubStatus({ repo: REPO, headSha: null, comments: [ghComment(1, "LGTM, merged")] }), null);
+
+  // Issue/PR without a HEAD cannot satisfy SHA-bound QA markers (no guessing from closed/merged).
+  const noHead = resolveGitHubStatus({ repo: REPO, headSha: null, comments: [ghComment(1, `[QA_READY]\nHEAD: ${SHA_A}`)] });
+  assert.equal(noHead, null);
+});
+
+test("완료 requires explicit FINAL_APPROVED + WORK_COMPLETED on the same current HEAD and 업무 ID", () => {
+  const complete = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_B,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(1, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:01:00Z"),
+      ghComment(2, `[QA_PASS]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:02:00Z"),
+      ghComment(3, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:03:00Z"),
+      ghComment(4, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:04:00Z"),
+    ],
+  });
+  assert.equal(complete.status, "완료");
+  assert.equal(complete.marker, "WORK_COMPLETED");
+
+  // Final approval without completion evidence stays QA 검증중.
+  const onlyApproval = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_B,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(1, `[QA_PASS]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:02:00Z"),
+      ghComment(2, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}`, "2027-01-01T00:03:00Z"),
+    ],
+  });
+  assert.equal(onlyApproval.status, "QA 검증중");
+  assert.equal(onlyApproval.note, QA_PASS_NOTE);
+  assert.equal(onlyApproval.pendingFinalApproval, true);
+
+  // Business ID mismatch → not 완료.
+  const mismatch = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_B,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(1, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
+      ghComment(2, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
+      ghComment(3, `[WORK_COMPLETED]\n업무 ID: T-OTHER\nHEAD: ${SHA_B}`),
+    ],
+  });
+  assert.equal(mismatch.status, "QA 검증중");
+
+  // Completion evidence on stale SHA → not 완료.
+  const staleComplete = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_B,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(1, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
+      ghComment(2, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_C}`),
+      ghComment(3, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD: ${SHA_C}`),
+    ],
+  });
+  assert.equal(staleComplete.status, "QA 검증중");
+
+  // A newer QA_HOLD after completion starts a new round → HOLD.
+  const reopened = resolveGitHubStatus({
+    repo: REPO,
+    headSha: SHA_B,
+    body: "업무 ID: T-9",
+    comments: [
+      ghComment(1, `[QA_READY]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
+      ghComment(2, `[FINAL_APPROVED]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
+      ghComment(3, `[WORK_COMPLETED]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
+      ghComment(4, `[QA_HOLD]\n업무 ID: T-9\nHEAD: ${SHA_B}`),
+    ],
+  });
+  assert.equal(reopened.status, "HOLD");
+});
+
+// ---------------------------------------------------------------------------
+// Fetch pipeline: pagination, dedup, ETag/304, rate limit, network
+// ---------------------------------------------------------------------------
+
+function baseRoutes({ repo = REPO, issues, pulls = [], comments = {} }) {
+  const routes = {};
+  routes[issueUrl(repo, 1)] = { body: issues };
+  routes[pullsUrl(repo, 1)] = { body: pulls };
+  for (const [n, pages] of Object.entries(comments)) {
+    routes[commentsUrl(repo, Number(n), 1)] = Array.isArray(pages) ? { body: pages } : pages;
+  }
+  return routes;
+}
+
+test("pagination, comment dedup and repo#number dedup", async () => {
+  const issuesPage1 = Array.from({ length: 10 }, (_, i) => ghIssue(i + 1, { pull_request: { url: "x" } }));
+  issuesPage1[1] = ghIssue(2, { pull_request: { url: "x" }, updated_at: "2027-01-01T01:00:00Z" });
+  const issuesPage2 = [ghIssue(1, { pull_request: { url: "x" } }), ghIssue(11, { pull_request: { url: "x" } })];
+  // The same item (repo#1) appears on both pages; duplicate comment id appears on both comment pages.
+  const routes = {
+    [issueUrl(REPO, 1)]: { body: issuesPage1, headers: { link: `<${issueUrl(REPO, 2)}>; rel="next"` } },
+    [issueUrl(REPO, 2)]: { body: issuesPage2 },
+    [pullsUrl(REPO, 1)]: {
+      body: Array.from({ length: 10 }, (_, i) => ({ number: i + 1, draft: true, head: { sha: SHA_A } })),
+    },
+    [commentsUrl(REPO, 1, 1)]: {
+      body: [ghComment(100, `[WORK_STARTED]\n업무 ID: T-DUP`, "2027-01-01T00:01:00Z")],
+      headers: { link: `<${commentsUrl(REPO, 1, 2)}>; rel="next"` },
+    },
+    [commentsUrl(REPO, 1, 2)]: {
+      body: [ghComment(100, `[WORK_STARTED]\n업무 ID: T-DUP`, "2027-01-01T00:01:00Z"), ghComment(101, `[QA_READY]\n업무 ID: T-DUP\nHEAD: ${SHA_A}`, "2027-01-01T00:02:00Z")],
+    },
+  };
+  for (let n = 2; n <= 6; n++) {
+    routes[pullsUrl(REPO, 1)].body[n - 1] = { number: n, draft: false, head: { sha: SHA_A } };
+  }
+  // items 2..6: item 2 shares the same 업무 ID as item 1 (dedup by business ID, newer updated_at wins)
+  routes[commentsUrl(REPO, 2, 1)] = { body: [ghComment(200, `[WORK_STARTED]\n업무 ID: T-DUP`, "2027-01-01T00:05:00Z")] };
+  for (let n = 3; n <= 6; n++) {
+    routes[commentsUrl(REPO, n, 1)] = { body: [] }; // unmarked → skipped
+  }
+
+  const res = await fetchGitHubTasks({ repos: [REPO], fetchImpl: makeFetch(routes), storage: memStorage(), now: () => 1000 });
+  assert.equal(res.ok, true);
+  assert.equal(res.status, "ok");
+  // page 2 fetched for issues (pagination followed)
+  assert.ok(res.stats.requests >= 2);
+  // Only canonical repo#2 survived the business-ID dedup (updated 00:05 > 00:01)
+  assert.equal(res.tasks.length, 1);
+  assert.equal(res.tasks[0].key, `${REPO}#2`);
+  assert.equal(res.deduped, 1);
+  assert.equal(res.skippedUnmarked, 4);
+  // latestCommentId cursor is tracked for polling dedup
+  assert.equal(res.tasks[0].latestCommentId, "200");
+});
+
+test("similar titles without explicit 업무 ID are not fuzzy-merged", async () => {
+  const routes = baseRoutes({
+    issues: [ghIssue(1, { title: "같은 제목" }), ghIssue(2, { title: "같은 제목" })],
+    comments: {
+      1: [ghComment(11, "[WORK_STARTED]")],
+      2: [ghComment(21, "[WORK_STARTED]")],
+    },
+  });
+  const res = await fetchGitHubTasks({ repos: [REPO], fetchImpl: makeFetch(routes), storage: memStorage(), now: () => 1000 });
+  assert.equal(res.tasks.length, 2);
+  assert.equal(res.deduped, 0);
+});
+
+test("ETag conditional requests send If-None-Match and reuse 304 cached bodies without re-parsing network", async () => {
+  const storage = memStorage();
+  let mode = "200";
+  const routes = {};
+  const serve = (body, etag) => ({ body, headers: { etag } });
+  const issueBody = [ghIssue(1, { pull_request: { url: "x" } })];
+  const pullBody = [{ number: 1, draft: true, head: { sha: SHA_A } }];
+  const commentBody = [ghComment(1, `[QA_READY]\n업무 ID: T-ETAG\nHEAD: ${SHA_A}`)];
+  routes[issueUrl(REPO, 1)] = () => (mode === "304" ? makeResponse(304, null, { etag: 'W/"i1"', "x-ratelimit-remaining": "59" }) : makeResponse(200, issueBody, { etag: 'W/"i1"', "x-ratelimit-remaining": "59" }));
+  routes[pullsUrl(REPO, 1)] = () => (mode === "304" ? makeResponse(304, null, { etag: 'W/"p1"' }) : makeResponse(200, pullBody, { etag: 'W/"p1"' }));
+  routes[commentsUrl(REPO, 1, 1)] = () => (mode === "304" ? makeResponse(304, null, { etag: 'W/"c1"' }) : makeResponse(200, commentBody, { etag: 'W/"c1"' }));
+
+  const first = await fetchGitHubTasks({ repos: [REPO], fetchImpl: makeFetch(routes), storage, now: () => 1000 });
+  assert.equal(first.ok, true);
+  assert.equal(first.tasks.length, 1);
+  assert.equal(first.stats.requests, 3);
+  assert.equal(first.stats.notModified, 0);
+
+  mode = "304";
+  const fetch2 = makeFetch(routes);
+  const second = await fetchGitHubTasks({ repos: [REPO], fetchImpl: fetch2, storage, now: () => 5000 });
+  assert.equal(second.ok, true);
+  assert.equal(second.stats.requests, 3);
+  assert.equal(second.stats.notModified, 3);
+  assert.equal(second.tasks.length, 1);
+  assert.equal(second.tasks[0].status, "QA 검증중");
+  assert.equal(second.tasks[0].businessId, "T-ETAG");
+  assert.ok(fetch2.calls.every((c) => typeof c.headers["If-None-Match"] === "string" && c.headers["If-None-Match"].length > 0));
+  assert.equal(second.rate.remaining, 59);
+});
+
+test("rate limit 403 with X-RateLimit-Remaining: 0 blocks further requests until reset", async () => {
+  const storage = memStorage();
+  let nowMs = 1_000_000;
+  let allow = false;
+  const okRoutes = baseRoutes({
+    issues: [ghIssue(1, { pull_request: { url: "x" } })],
+    pulls: [{ number: 1, draft: true, head: { sha: SHA_A } }],
+    comments: { 1: [ghComment(1, `[WORK_STARTED]\n업무 ID: T-RL\nHEAD: ${SHA_A}`)] },
+  });
+  const fetchImpl = makeFetch({
+    ...okRoutes,
+    [issueUrl(REPO, 1)]: () =>
+      allow
+        ? makeResponse(200, [ghIssue(1, { pull_request: { url: "x" } })], { "x-ratelimit-remaining": "1" })
+        : makeResponse(403, { message: "API rate limit exceeded" }, {
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-reset": String(Math.floor((nowMs + 600_000) / 1000)),
+            "x-ratelimit-limit": "60",
+          }),
+  });
+
+  const blocked = await fetchGitHubTasks({ repos: [REPO], fetchImpl, storage, now: () => nowMs });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.status, "rate_limited");
+  assert.ok(blocked.retryAt);
+  assert.deepEqual(blocked.tasks, []);
+  const callsAfterBlock = fetchImpl.calls.length;
+
+  // Before retryAt: no new network request is attempted.
+  nowMs += 60_000;
+  const stillBlocked = await fetchGitHubTasks({ repos: [REPO], fetchImpl, storage, now: () => nowMs });
+  assert.equal(stillBlocked.status, "rate_limited");
+  assert.equal(fetchImpl.calls.length, callsAfterBlock);
+
+  // After retryAt: fetching resumes.
+  allow = true;
+  nowMs += 700_000;
+  const recovered = await fetchGitHubTasks({ repos: [REPO], fetchImpl, storage, now: () => nowMs });
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.tasks.length, 1);
+});
+
+test("429 with Retry-After returns rate_limited with retryAt from Retry-After seconds", async () => {
+  const nowMs = 5_000_000;
+  const fetchImpl = makeFetch({
+    [issueUrl(REPO, 1)]: { status: 429, headers: { "retry-after": "120" }, body: { message: "slow down" } },
+  });
+  const res = await fetchGitHubTasks({ repos: [REPO], fetchImpl, storage: memStorage(), now: () => nowMs });
+  assert.equal(res.ok, false);
+  assert.equal(res.status, "rate_limited");
+  assert.equal(Date.parse(res.retryAt), nowMs + 120_000);
+});
+
+test("403 without rate-limit headers is reported as an error, not rate_limited", async () => {
+  const fetchImpl = makeFetch({
+    [issueUrl(REPO, 1)]: { status: 403, body: { message: "forbidden" }, headers: { "x-ratelimit-remaining": "42" } },
+  });
+  const res = await fetchGitHubTasks({ repos: [REPO], fetchImpl, storage: memStorage(), now: () => 1000 });
+  assert.equal(res.ok, false);
+  assert.equal(res.status, "error");
+});
+
+test("network failure degrades to stale cached snapshot and reports offline", async () => {
+  const storage = memStorage();
+  const okRoutes = baseRoutes({
+    issues: [ghIssue(1, { pull_request: { url: "x" } })],
+    pulls: [{ number: 1, draft: true, head: { sha: SHA_A } }],
+    comments: { 1: [ghComment(1, `[QA_HOLD]\n업무 ID: T-OFF\nHEAD: ${SHA_A}`)] },
+  });
+  const first = await fetchGitHubTasks({ repos: [REPO], fetchImpl: makeFetch(okRoutes), storage, now: () => 1000 });
+  assert.equal(first.ok, true);
+  assert.equal(first.tasks.length, 1);
+
+  // Simulate offline: all requests throw.
+  const offlineFetch = async () => {
+    throw new Error("offline");
+  };
+  const offline = await fetchGitHubTasks({ repos: [REPO], fetchImpl: offlineFetch, storage, now: () => 5000 });
+  assert.equal(offline.ok, false);
+  assert.equal(offline.status, "offline");
+  assert.equal(offline.stale, true);
+  assert.equal(offline.fromCache, true);
+  assert.equal(offline.tasks.length, 1);
+  assert.equal(offline.tasks[0].status, "HOLD");
+  assert.equal(offline.fetchedAt, new Date(1000).toISOString());
+});
+
+test("explicit offline result with no cache has empty tasks and no fabricated state", async () => {
+  const res = await fetchGitHubTasks({
+    repos: [REPO],
+    fetchImpl: async () => {
+      throw new Error("offline");
+    },
+    storage: memStorage(),
+    now: () => 1000,
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.status, "offline");
+  assert.deepEqual(res.tasks, []);
+  assert.equal(res.fetchedAt, null);
+});
+
+test("task view converts to the existing Report shape with 5-status values only", async () => {
+  const routes = baseRoutes({
+    issues: [ghIssue(7, { title: "테스트 작업", pull_request: { url: "x" } })],
+    pulls: [{ number: 7, draft: true, head: { sha: SHA_A } }],
+    comments: { 7: [ghComment(70, `[QA_PASS]\n업무 ID: T-VIEW\nHEAD: ${SHA_A}`)] },
+  });
+  const res = await fetchGitHubTasks({ repos: [REPO], fetchImpl: makeFetch(routes), storage: memStorage(), now: () => 1000 });
+  assert.equal(res.tasks.length, 1);
+  const view = githubTaskToReport(res.tasks[0]);
+  assert.equal(view.id, `gh:${REPO}#7`);
+  assert.equal(view.source, "github");
+  assert.equal(view.agent, "GitHub");
+  assert.equal(view.department, "sword-rune PR #7");
+  assert.equal(view.repoLabel, "sword-rune");
+  assert.equal(view.status, "QA 검증중");
+  assert.equal(view.statusNote, QA_PASS_NOTE);
+  assert.equal(view.githubUrl, `https://github.com/${REPO}/issues/7`);
+  assert.ok(view.detail.includes("QA PASS (최종 승인 대기)"));
+  assert.ok(view.detail.includes("원문: https://github.com/"));
+  assert.ok(!["내 차례", "대표 승인 대기"].includes(view.status));
+});
+
+test("poll interval is conservative (60-120s) and cache key is versioned", () => {
+  assert.ok(GITHUB_POLL_INTERVAL_MS >= 60_000 && GITHUB_POLL_INTERVAL_MS <= 120_000);
+  assert.equal(typeof GITHUB_CACHE_KEY, "string");
+});
+
+test("auto-refresh pacing spreads the remaining rate-limit budget and waits for reset when exhausted", async () => {
+  const now = 1_000_000;
+  const resetAt = new Date(now + 3_600_000).toISOString();
+  assert.equal(computeNextPollAllowedAt(now, null, 12), null);
+  assert.equal(computeNextPollAllowedAt(now, { limit: 60, remaining: 0, resetAt }, 12), now + 3_600_000);
+  // 48 remaining / 12 cost = 4 affordable polls → spread over the hour (720s), slower than the 90s base.
+  assert.equal(computeNextPollAllowedAt(now, { limit: 60, remaining: 48, resetAt }, 12), now + 720_000);
+  // Plenty of budget: never faster than the 90s base interval.
+  assert.equal(computeNextPollAllowedAt(now, { limit: 60, remaining: 600, resetAt }, 12), now + GITHUB_POLL_INTERVAL_MS);
+
+  // Through the fetch pipeline: low remaining header → nextPollAllowedAt set to the reset time.
+  const resetSec = Math.floor((now + 600_000) / 1000);
+  const headers = { "x-ratelimit-limit": "60", "x-ratelimit-remaining": "1", "x-ratelimit-reset": String(resetSec) };
+  const routes = {
+    [issueUrl(REPO, 1)]: { body: [], headers },
+    [pullsUrl(REPO, 1)]: { body: [], headers },
+  };
+  const res = await fetchGitHubTasks({ repos: [REPO], fetchImpl: makeFetch(routes), storage: memStorage(), now: () => now });
+  assert.equal(res.ok, true);
+  assert.equal(res.nextPollAllowedAt, new Date(resetSec * 1000).toISOString());
+});
+
+// ---------------------------------------------------------------------------
+// CSP verification (source + built root index.html)
+// ---------------------------------------------------------------------------
+
+function cspOf(html) {
+  const m = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/);
+  assert.ok(m, "CSP meta tag present");
+  return m[1];
+}
+
+test("CSP allows exactly https://api.github.com in connect-src in source and root output (no wildcard, no weakening)", () => {
+  const files = [resolve(HERE, "../index.html"), resolve(HERE, "../../index.html")];
+  for (const file of files) {
+    const csp = cspOf(readFileSync(file, "utf8"));
+    const directives = Object.fromEntries(csp.split(";").map((d) => d.trim()).filter(Boolean).map((d) => {
+      const [k, ...rest] = d.split(/\s+/);
+      return [k, rest];
+    }));
+    assert.ok(directives["connect-src"].includes("https://api.github.com"), `${file}: api.github.com allowed`);
+    assert.ok(directives["connect-src"].includes("https://urghqmfpwhbzzgnijomx.supabase.co"), `${file}: supabase still allowed`);
+    assert.equal(directives["connect-src"].filter((s) => s.includes("api.github.com")).length, 1);
+    assert.equal(directives["connect-src"].some((s) => s.includes("*")), false, "no wildcard in connect-src");
+    assert.equal(csp.includes("unsafe-inline"), false, "no unsafe-inline");
+    assert.deepEqual(directives["default-src"], ["'self'"]);
+    assert.deepEqual(directives["script-src"], ["'self'"]);
+    assert.deepEqual(directives["object-src"], ["'none'"]);
+    assert.deepEqual(directives["base-uri"], ["'self'"]);
+    assert.deepEqual(directives["form-action"], ["'self'"]);
+  }
+});
