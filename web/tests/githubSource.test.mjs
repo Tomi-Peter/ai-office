@@ -1561,3 +1561,16 @@ test("CSP allows exactly https://api.github.com in connect-src in source and roo
     assert.deepEqual(directives["form-action"], ["'self'"]);
   }
 });
+
+
+test("Metaverse: explicit assignment and later owner update, no name-only guesses", async () => {
+  const {readOfficeAssignment}=await import("../.test-build/githubSource.js");
+  const owner={id:10,user:{login:"Tomi-Peter"}};
+  const body="[WORK_REQUEST]\n토미 승인: 피클 실행 PM/개발 책임자에게 전달.";
+  assert.deepEqual(readOfficeAssignment(REPO2,body,owner,[]),{agent:"pickle",commentId:null});
+  const change={id:8283612962,body:"[OWNER_UPDATE] 토미 지시로 본 이슈의 구현 담당을 ChatGPT로 변경. 피클은 이 작업을 착수하지 말고 검과 룬에 집중.",user:{login:"Tomi-Peter"},created_at:"2027-01-01T00:00:00Z"};
+  assert.deepEqual(readOfficeAssignment(REPO2,body,owner,[change]),{agent:"chatgpt",commentId:"8283612962"});
+  assert.equal(readOfficeAssignment(REPO2,"일반 보고서: 피클이 개발하고 ChatGPT가 검토.",owner,[]),null);
+  assert.deepEqual(readOfficeAssignment(REPO2,body,owner,[{...change,user:{login:"someone-else"}}]),{agent:"pickle",commentId:null});
+  assert.equal(readOfficeAssignment(REPO2,"[WORK_REQUEST]\n담당: 뮤즈",{id:11,user:{login:"other"}},[]),null);
+});

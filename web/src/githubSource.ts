@@ -1122,11 +1122,54 @@ export type GitHubSyncStatus = "ok" | "rate_limited" | "offline" | "error";
 
 export type GitHubRateInfo = { limit: number | null; remaining: number | null; resetAt: string | null };
 
+// Read-only attribution for the metaverse. Assignment is separate from QA status.
+export type OfficeAgentId = "tomi" | "pickle" | "chatgpt" | "muse";
+export type OfficeAssignment = {
+  agent: OfficeAgentId; title: string; repoLabel: string; url: string;
+  evidenceUrl: string; status: GitHubStatus | null; updatedAt: string;
+};
+const officeAgentName = "(토미|Tomi|피클|Pickle|ChatGPT|뮤즈|Muse)";
+function officeAgentId(name: string): OfficeAgentId {
+  switch (name.toLowerCase()) {
+    case "토미": case "tomi": return "tomi";
+    case "피클": case "pickle": return "pickle";
+    case "chatgpt": return "chatgpt";
+    default: return "muse";
+  }
+}
+/** Recognize explicit assignment text, not a mention or shared GitHub login. */
+export function readOfficeAssignment(repo: string, body: string | null | undefined, author: GitHubCommentInput, comments: readonly GitHubCommentInput[]): { agent: OfficeAgentId; commentId: string | null } | null {
+  function parse(raw: string, update: boolean): OfficeAgentId | null {
+    const lines = raw.replace(/\*\*/g, "").split(/\r?\n/).filter(l=>!/^\s*(?:>|`{3})/.test(l));
+    const label = new RegExp("^\\s*(?:[-*]\\s*)?(?:구현 |개발 |실행 |업무 )?담당(?:자)?\\s*[:：=]\\s*"+officeAgentName+"(?:\\s|$|[·,.(/])","i");
+    const change = new RegExp("(?:구현 |개발 |실행 |업무 )?담당(?:자)?(?:을|를)\\s*"+officeAgentName+"(?:으?로)\\s*변경","i");
+    const delegate = new RegExp(officeAgentName+"\\s+(?:실행 PM/개발 책임자|개발 책임자|디자인 담당자)에게\\s*전달","i");
+    const found = new Set<OfficeAgentId>();
+    for (const line of lines) {
+      const match = line.match(label) || (update ? line.match(change) : line.match(delegate));
+      if (match) found.add(officeAgentId(match[1]));
+    }
+    return found.size === 1 ? [...found][0] : null;
+  }
+  let selected: {agent:OfficeAgentId;commentId:string|null}|null=null;
+  if (body && isTrustedAuthor(author,repo) && /^\s*\[(?:WORK_REQUEST|OWNER_APPROVED)\]/i.test(body)) {
+    const a=parse(body,false); if(a)selected={agent:a,commentId:null};
+  }
+  const ordered=[...comments].sort((a,b)=>(Date.parse(a.created_at||"")||0)-(Date.parse(b.created_at||"")||0)||Number(a.id)-Number(b.id));
+  for(const c of ordered){
+    if(!c.body || !isTrustedAuthor(c,repo) || !/^\s*\[(?:OWNER_UPDATE|WORK_REQUEST|OWNER_APPROVED|WORK_STARTED)\]/i.test(c.body))continue;
+    // A documented assignment/owner update may supersede the older assignment.
+    const a=parse(c.body,true);if(a)selected={agent:a,commentId:String(c.id)};
+  }
+  return selected;
+}
+
 export type GitHubSyncResult = {
   ok: boolean;
   status: GitHubSyncStatus;
   message: string;
   tasks: GitHubTask[];
+  assignments: OfficeAssignment[];
   fetchedAt: string | null;
   fromCache: boolean;
   stale: boolean;
@@ -1159,7 +1202,7 @@ type CachedEntry = { etag: string; body: unknown };
 type GitHubCache = {
   v: 1;
   entries: Record<string, CachedEntry>;
-  snapshot: { tasks: GitHubTask[]; fetchedAt: string; skippedUnmarked: number; deduped: number } | null;
+  snapshot: { tasks: GitHubTask[]; assignments?: OfficeAssignment[]; fetchedAt: string; skippedUnmarked: number; deduped: number } | null;
   blockedUntil: number;
 };
 
@@ -1315,6 +1358,7 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
       status,
       message,
       tasks: snap ? snap.tasks : [],
+      assignments: snap?.assignments ?? [],
       fetchedAt: snap ? snap.fetchedAt : null,
       fromCache: !!snap,
       stale: !!snap,
@@ -1457,6 +1501,7 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
     };
 
     const tasksByKey = new Map<string, GitHubTask>();
+    const assignments: OfficeAssignment[] = [];
     const explicitIssueRefs = new Map<string, number[]>();
     let skippedUnmarked = 0;
 
@@ -1482,6 +1527,11 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
         const headSha = isPull ? pullInfo?.sha ?? null : null;
         const linkedIssueNumbers = extractLinkedIssueNumbers(issue.body);
         const resolved = resolveGitHubStatus({ repo, number: issue.number, linkedIssueNumbers, headSha, body: issue.body, comments });
+        const assignment = readOfficeAssignment(repo, issue.body, {id:issue.number,user:issue.user}, comments);
+        if(assignment && resolved?.status!=="완료" && String(issue.state||"open")==="open"){
+          const url="https://github.com/"+repo+"/"+(isPull?"pull":"issues")+"/"+issue.number;
+          assignments.push({agent:assignment.agent,title:issue.title.trim(),repoLabel:repo.split("/")[1],url,evidenceUrl:assignment.commentId?url+"#issuecomment-"+assignment.commentId:url,status:resolved?.status??null,updatedAt:issue.updated_at});
+        }
         if (!resolved) {
           skippedUnmarked++;
           continue;
@@ -1649,7 +1699,8 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
 
     const tasks = kept.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
     const fetchedAt = new Date(now()).toISOString();
-    cache.snapshot = { tasks, fetchedAt, skippedUnmarked, deduped };
+    assignments.sort((a,b)=>Date.parse(b.updatedAt)-Date.parse(a.updatedAt));
+    cache.snapshot = { tasks, assignments, fetchedAt, skippedUnmarked, deduped };
     cache.blockedUntil = 0;
     saveCache(storage, cacheKey, cache);
     return {
@@ -1657,6 +1708,7 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
       status: "ok",
       message: "",
       tasks,
+      assignments,
       fetchedAt,
       fromCache: false,
       stale: false,
@@ -1683,3 +1735,4 @@ export async function fetchGitHubTasks(options: FetchGitHubOptions = {}): Promis
     return snapshotResult(status, false, err.message, retryAt);
   }
 }
+

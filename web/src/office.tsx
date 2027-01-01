@@ -1,6 +1,6 @@
 import Metaverse from "./Metaverse";
 import {getOffice,writeOffice,deleteReport} from "./api";
-import {fetchGitHubTasks,githubTaskToReport,GITHUB_POLL_INTERVAL_MS,extractBusinessId} from "./githubSource";
+import {fetchGitHubTasks,githubTaskToReport,GITHUB_POLL_INTERVAL_MS,extractBusinessId,type OfficeAssignment} from "./githubSource";
 import {UI_STATUS_META,UI_STATUS_VALUES,displayStatus,statusTone,statusLabel,normalizeReportStatus,STATUS_AUTHORITY_NOTE,statusSourceLabel,actorKindLabel} from "./statuses";
 import {useEffect,useRef,useState} from "react";
 import {Bot,ClipboardList,Users,RefreshCw,Search,Plus,ShieldCheck,Copy,X,Check,CheckCircle,Link2,Menu,Maximize2,AlertCircle,Trash2,Hourglass,CirclePlay,OctagonAlert,RotateCcw,Building2} from "lucide-react";
@@ -143,7 +143,7 @@ function ReportDetailModal({report,onClose,onDeleted}:{report:Report;onClose:()=
 export default function Office({onLogout}:{onLogout:()=>void}){
  const [tab,setTab]=useState<Tab>(()=>new URLSearchParams(location.search).get("view")==="office"?"office":"reports"),[reports,setReports]=useState<Report[]>([]),[agents,setAgents]=useState<Agent[]>([]);
  const [loaded,setLoaded]=useState(false),[loading,setLoading]=useState(false),[errors,setErrors]=useState<Record<string,string>>({}),[last,setLast]=useState<Date|null>(null);
- const [ghTasks,setGhTasks]=useState<Report[]>([]);
+ const [ghTasks,setGhTasks]=useState<Report[]>([]),[ghAssignments,setGhAssignments]=useState<OfficeAssignment[]>([]);
  const [ghSync,setGhSync]=useState<{status:"idle"|"ok"|"rate_limited"|"offline"|"error";message:string;fetchedAt:string|null;stale:boolean;skippedUnmarked:number;retryAt:string|null}>({status:"idle",message:"",fetchedAt:null,stale:false,skippedUnmarked:0,retryAt:null});
  const [q,setQ]=useState(""),[filter,setFilter]=useState("전체"),[dept,setDept]=useState("전체"),[mobile,setMobile]=useState(false);
  const [toast,setToast]=useState(""),toastTimer=useRef<number|null>(null);
@@ -164,6 +164,7 @@ export default function Office({onLogout}:{onLogout:()=>void}){
   if(ghRefreshing.current)return;ghRefreshing.current=true;
   try{const r=await fetchGitHubTasks();
    setGhTasks(r.tasks.map(githubTaskToReport));
+   setGhAssignments(r.assignments);
    setGhSync({status:r.status,message:r.message,fetchedAt:r.fetchedAt,stale:r.stale,skippedUnmarked:r.skippedUnmarked,retryAt:r.retryAt});
    ghNextPollAt.current=r.nextPollAllowedAt?Date.parse(r.nextPollAllowedAt):0;
    if(r.fetchedAt)ghLastAt.current=Date.now();
@@ -241,7 +242,7 @@ POST는 Prefer: return=minimal 헤더를 사용합니다. HTTP 2xx 응답만 성
     {sectionError&&<div className="alert" role="alert"><AlertCircle size={19}/><span>{sectionError}{loaded&&last?" · 기존 데이터가 표시될 수 있습니다.":""}</span><button onClick={refreshAll}>다시 시도</button></div>}
     {ghBad&&tab!=="office"&&<div className="alert" role="alert"><AlertCircle size={19}/><span>{ghMessage}</span><button onClick={refreshAll}>다시 시도</button></div>}
     {notice&&<div className="notice" role="status">{notice}<button className="smallIcon" onClick={()=>setNotice("")}><X size={16}/></button></div>}
-    {tab==="office"&&<Metaverse tasks={ghTasks} sync={ghSync} onBack={()=>navigate("reports")}/>}
+    {tab==="office"&&<Metaverse tasks={ghTasks} assignments={ghAssignments} sync={ghSync} onBack={()=>navigate("reports")}/>}
     {tab==="reports"&&<>
      <div className="statsArea">
       <div className="stats opt-grid" aria-label="상태별 업무 보고 건수">{statItems.map(renderStat)}</div>
