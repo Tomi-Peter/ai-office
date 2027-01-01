@@ -30,14 +30,23 @@
 //     [QA_PASS] (matching handoff ID, not superseded by a later [QA_HOLD]) < [FINAL_APPROVED] <
 //     [WORK_COMPLETED]. A completion before the final approval (or before QA_PASS) never
 //     satisfies the chain; a later valid completion after the approval does.
-//   * Evidence must be concrete AND linked to this item (repo + item number + thread): same-repo
-//     https://github.com/<repo>/pull/<number> or /issues/<number> (well-formed #issuecomment-N
-//     anchor), /commit/<sha> (7–40 hex, distinct from the bare HEAD SHA) or /releases/tag/<tag>;
-//     `#issuecomment-<id>` must match a real comment in this thread; an approval ID needs a real
-//     alphanumeric token value (≥8 chars, letters + digits); completion accepts an explicitly
-//     labeled merge/commit SHA distinct from HEAD. Empty/punctuation-only labels (`승인 근거:`
-//     alone) and unrelated third-party URLs never count. Bare markers never promote, and an
-//     active HOLD blocks completion; ignored/unverified markers are counted and shown in detail.
+//   * Evidence must be concrete AND verifiable against this item (repo + item number + thread):
+//     - A bare self PR/issue link (`/pull/<number>` or `/issues/<number>` with no comment anchor)
+//       is NEVER approval/completion evidence: an OPEN link, and even a closed/merged PR, does
+//       not prove an approval or completion action. Item URLs require a valid `#issuecomment-<id>`.
+//     - `#issuecomment-<id>` must exist in this item's actual thread comments (`validCommentIds`,
+//       always supplied by resolveGitHubStatus) AND the referenced comment must carry the meaning
+//       of the claimed action: [FINAL_APPROVED] evidence must point at a trusted QA/approval
+//       anchor (valid [QA_PASS], latest valid [QA_READY] handoff, or a trusted [OWNER_APPROVED] /
+//       [FINAL_APPROVED] / [QA_PASS] comment); [WORK_COMPLETED] evidence must point at a trusted
+//       [FINAL_APPROVED] / [WORK_COMPLETED] / [QA_PASS] comment. A plain comment, a non-existent
+//       ID, or a marker citing its own comment ID never counts.
+//     - /commit/<sha> (7–40 hex, distinct from the bare HEAD SHA), /releases/tag/<tag>, an
+//       explicitly labeled merge/commit SHA distinct from HEAD, a real approval ID token
+//       (≥8 chars, letters + digits) and an explicit PR/issue ref remain accepted. Empty/
+//       punctuation-only labels (`승인 근거:` alone) and unrelated third-party URLs never count.
+//     Bare markers never promote, and an active HOLD blocks completion; ignored/unverified
+//     markers are counted and shown in detail.
 //   * Linked issue/PR entries sharing an 업무 ID (or an explicit issue ref from the PR body) merge
 //     by valid explicit marker timestamp/priority — never by raw updated_at of plain comments.
 //   * Closed PRs are queried with a bounded state=closed single page solely to surface PRs that
@@ -341,6 +350,21 @@ export type ConcreteEvidenceContext = {
   validCommentIds?: readonly (string | number)[] | null;
   /** Issue numbers explicitly linked to this item (e.g. `Ref #7` in the PR body). */
   linkedIssueNumbers?: readonly (number | string)[] | null;
+  /**
+   * Trusted thread comment IDs that can anchor [FINAL_APPROVED] evidence: the valid [QA_PASS], the
+   * latest valid [QA_READY] handoff, and trusted [OWNER_APPROVED] / [FINAL_APPROVED] / [QA_PASS]
+   * comments. When supplied (resolveGitHubStatus always supplies it), only these IDs verify a
+   * referenced comment for approval evidence.
+   */
+  approvalAnchorCommentIds?: readonly (string | number)[] | null;
+  /**
+   * Trusted thread comment IDs that can anchor [WORK_COMPLETED] evidence: trusted [FINAL_APPROVED]
+   * / [WORK_COMPLETED] / [QA_PASS] comments. When supplied, only these IDs verify a referenced
+   * comment for completion evidence.
+   */
+  completionAnchorCommentIds?: readonly (string | number)[] | null;
+  /** Comment ID of the marker being checked; citing its own comment is never independent evidence. */
+  selfCommentId?: string | number | null;
 };
 
 /** Removes the marker's own HEAD SHA declaration so it is never mistaken for evidence. */
@@ -390,35 +414,43 @@ function parseGitHubEvidenceUrl(raw: string): { slug: string; segments: string[]
   return { slug, segments, fragment };
 }
 
+type LinkedGitHubEvidenceRef =
+  | { kind: "comment"; commentId: string }
+  | { kind: "commit" }
+  | { kind: "release" };
+
 /**
- * A GitHub URL is linked evidence only when it belongs to the item's own repository (or the
- * allowlisted repositories when no context is supplied) AND points at an actual artifact of this
- * item: `/pull/<number>`, `/issues/<number>` (with a well-formed `#issuecomment-<digits>` anchor
- * when present), `/commit/<sha>` (real 7–40 hex SHA distinct from the bare HEAD declaration), or
- * `/releases/tag/<tag>`. An unrelated third-party repository URL or another item's number never
- * qualifies.
+ * Resolves what verifiable artifact of THIS item a GitHub URL points at, or null when it proves
+ * nothing. It must belong to the item's own repository (or the allowlisted repositories when no
+ * context is supplied).
+ * - `/pull/<number>` / `/issues/<number>`: ONLY with a strict `#issuecomment-<digits>` anchor and
+ *   this item's number (or a linked issue). A bare self-PR/issue URL is rejected: an OPEN link,
+ *   and even a closed/merged PR, never proves an approval or completion action by itself.
+ * - `/commit/<sha>`: real 7–40 hex SHA distinct from the bare HEAD declaration.
+ * - `/releases/tag/<tag>`: real release tag.
+ * Unrelated third-party repository URLs, another item's number and any other fragment fail.
  */
-function isLinkedGitHubEvidenceUrl(
+function resolveLinkedGitHubEvidenceUrl(
   raw: string,
   opts: { repoSlugs: ReadonlySet<string>; itemNumbers: ReadonlySet<number> | null; headLower: string | null },
-): boolean {
+): LinkedGitHubEvidenceRef | null {
   const parsed = parseGitHubEvidenceUrl(raw);
-  if (!parsed) return false;
-  if (!opts.repoSlugs.has(parsed.slug)) return false;
-  if (parsed.fragment) {
-    const fm = parsed.fragment.match(/^issuecomment-(.*)$/i);
-    // A comment anchor must carry a real numeric comment ID, never an empty/placeholder value.
-    if (fm && !/^\d+$/.test(fm[1])) return false;
-  }
+  if (!parsed) return null;
+  if (!opts.repoSlugs.has(parsed.slug)) return null;
   const head = (parsed.segments[0] ?? "").toLowerCase();
   if (head === "pull" || head === "issues") {
+    if (parsed.segments.length !== 2) return null;
     const num = positiveIntValue(parsed.segments[1]);
-    if (num === null) return false;
-    if (opts.itemNumbers && !opts.itemNumbers.has(num)) return false;
-    return true;
+    if (num === null) return null;
+    if (opts.itemNumbers && !opts.itemNumbers.has(num)) return null;
+    const fm = parsed.fragment.match(/^issuecomment-(\d+)$/i);
+    // A bare item URL (no anchor) or any non-comment fragment cannot verify an action.
+    if (!fm) return null;
+    return { kind: "comment", commentId: fm[1] };
   }
   if (head === "commit") {
-    return isDistinctCommitSha(parsed.segments[1] ?? "", opts.headLower);
+    if (parsed.segments.length !== 2) return null;
+    return isDistinctCommitSha(parsed.segments[1] ?? "", opts.headLower) ? { kind: "commit" } : null;
   }
   if (head === "releases" && (parsed.segments[1] ?? "").toLowerCase() === "tag") {
     let tag = parsed.segments[2] ?? "";
@@ -427,20 +459,86 @@ function isLinkedGitHubEvidenceUrl(
     } catch {
       // keep raw tag
     }
-    return /[A-Za-z0-9]/.test(tag);
+    return /[A-Za-z0-9]/.test(tag) ? { kind: "release" } : null;
   }
-  return false;
+  return null;
+}
+
+function normalizeCommentIdList(values: readonly (string | number)[] | null | undefined): Set<string> | null {
+  if (values === null || values === undefined) return null;
+  const out = new Set<string>();
+  for (const v of values) {
+    const s = v === null || v === undefined ? "" : String(v).trim();
+    if (/^\d+$/.test(s)) out.add(s);
+  }
+  return out;
+}
+
+/**
+ * Verifies a `#issuecomment-<id>` reference against this item's real thread data when available:
+ * - When `validCommentIds` is supplied (resolveGitHubStatus always supplies the actual thread),
+ *   the ID must exist in that thread. A non-existent anchor like `#issuecomment-999999999999999`
+ *   fails.
+ * - When role anchors are supplied (`approvalAnchorCommentIds` / `completionAnchorCommentIds`, or
+ *   the `qaPassCommentId` / `handoffCommentId` shortcuts), the referenced comment must have the
+ *   meaning that verifies the claimed action (approved QA anchor vs. completed/approved comment).
+ * - A marker citing its own comment ID is never independent evidence.
+ * Only when no thread data at all is supplied (direct helper call without context) is the numeric
+ * shape alone accepted.
+ */
+function isVerifiedCommentAnchor(
+  commentId: string,
+  kind: "approval" | "completion",
+  ctx: ConcreteEvidenceContext | null,
+  selfCommentId: string | null,
+  allowShapeOnly: boolean,
+): boolean {
+  if (!/^\d+$/.test(commentId)) return false;
+  if (selfCommentId && commentId === selfCommentId) return false;
+
+  const roleIds = new Set<string>();
+  let roleKnown = false;
+  const addRoleValues = (values: readonly (string | number)[] | null | undefined) => {
+    if (values === null || values === undefined) return;
+    roleKnown = true;
+    for (const v of values) {
+      const s = v === null || v === undefined ? "" : String(v).trim();
+      if (/^\d+$/.test(s)) roleIds.add(s);
+    }
+  };
+  const addRoleValue = (v: string | number | null | undefined) => {
+    if (v === null || v === undefined) return;
+    roleKnown = true;
+    const s = String(v).trim();
+    if (/^\d+$/.test(s)) roleIds.add(s);
+  };
+  if (kind === "approval") {
+    addRoleValues(ctx?.approvalAnchorCommentIds);
+    addRoleValue(ctx?.qaPassCommentId);
+    addRoleValue(ctx?.handoffCommentId);
+  } else {
+    addRoleValues(ctx?.completionAnchorCommentIds);
+    addRoleValue(ctx?.qaPassCommentId);
+  }
+
+  const validIds = normalizeCommentIdList(ctx?.validCommentIds);
+  if (validIds === null && !roleKnown) return allowShapeOnly;
+  if (validIds && !validIds.has(commentId)) return false;
+  if (roleKnown && !roleIds.has(commentId)) return false;
+  return true;
 }
 
 /**
  * Concrete evidence required beyond a bare marker + 업무 ID + HEAD SHA, linked to THIS item.
- * - approval (FINAL_APPROVED): same-repo GitHub URL to this item's PR/issue (or commit/release),
- *   an `#issuecomment-<id>` that is a real comment in this item's thread, an explicit PR/issue ref
- *   to this item, or an approval ID label with a real alphanumeric token value (≥8 chars, letters
- *   + digits). Empty/punctuation-only labels (`승인 근거:` alone) never count.
- * - completion (WORK_COMPLETED): same-repo GitHub URL to this item's PR/issue/commit/release, a
- *   thread `#issuecomment-<id>`, an explicit same-item PR/issue ref, or an explicitly labeled
- *   merge/commit SHA distinct from the bare HEAD SHA.
+ * - approval (FINAL_APPROVED): same-repo commit/release URL, a real thread comment anchor that
+ *   is a trusted QA/approval anchor (valid [QA_PASS], latest valid [QA_READY] handoff, trusted
+ *   [OWNER_APPROVED]/[FINAL_APPROVED]/[QA_PASS]), an explicit PR/issue ref to this item, or an
+ *   approval ID label with a real alphanumeric token value (≥8 chars, letters + digits). A bare
+ *   PR/issue URL, a non-existent comment anchor, a plain-comment anchor and self-citation fail.
+ *   Empty/punctuation-only labels (`승인 근거:` alone) never count.
+ * - completion (WORK_COMPLETED): same-repo commit/release URL, a real thread comment anchor to a
+ *   trusted [FINAL_APPROVED] / [WORK_COMPLETED] / [QA_PASS] comment, an explicit same-item
+ *   PR/issue ref, or an explicitly labeled merge/commit SHA distinct from the bare HEAD SHA.
  * Unrelated third-party URLs, unrelated PR/issue numbers, the marker's own HEAD SHA and empty
  * labels return false so the item stays QA 검증중 instead of promoting to 완료.
  */
@@ -474,33 +572,33 @@ export function hasConcreteEvidence(
     if (nums.size > 0) itemNumbers = nums;
   }
 
-  const commentIds = new Set<string>();
-  const addCommentId = (v: unknown) => {
-    const s = v === null || v === undefined ? "" : String(v).trim();
-    if (/^\d+$/.test(s)) commentIds.add(s);
-  };
-  addCommentId(ctx?.qaPassCommentId);
-  addCommentId(ctx?.handoffCommentId);
-  for (const v of ctx?.validCommentIds ?? []) addCommentId(v);
+  const selfRaw = ctx?.selfCommentId === null || ctx?.selfCommentId === undefined ? "" : String(ctx.selfCommentId).trim();
+  const selfCommentId = /^\d+$/.test(selfRaw) ? selfRaw : null;
+  const isVerifiedAnchor = (commentId: string, allowShapeOnly: boolean) =>
+    isVerifiedCommentAnchor(commentId, kind, ctx, selfCommentId, allowShapeOnly);
 
-  // 1) GitHub URLs: must belong to this repo and point at this item's artifact.
+  // 1) GitHub URLs: must belong to this repo and point at a verifiable artifact of this item.
+  //    Bare self PR/issue URLs (no comment anchor) and non-existent/meaningless anchors fail.
   const urlRe = /https:\/\/github\.com\/[^\s)\]}>"'`<]+/gi;
   const urls: string[] = [];
   let m: RegExpExecArray | null;
   while ((m = urlRe.exec(text))) {
     const cleaned = m[0].replace(/[.,;:!?]+$/g, "");
     urls.push(cleaned);
-    if (isLinkedGitHubEvidenceUrl(cleaned, { repoSlugs, itemNumbers, headLower })) return true;
+    const ref = resolveLinkedGitHubEvidenceUrl(cleaned, { repoSlugs, itemNumbers, headLower });
+    if (!ref) continue;
+    if (ref.kind === "commit" || ref.kind === "release") return true;
+    if (isVerifiedAnchor(ref.commentId, true)) return true;
   }
   // Everything below ignores URL text so a third-party URL cannot leak in via another pattern.
   let rest = text;
   for (const u of urls) rest = rest.split(u).join(" ");
 
-  // 2) Explicit `#issuecomment-<id>`: only when it matches a real comment in this item's thread.
-  if (commentIds.size > 0) {
+  // 2) Explicit `#issuecomment-<id>`: must be a real thread comment with the right meaning when known.
+  {
     const commentRefRe = /(?:^|[^/\w-])#issuecomment-(\d+)\b/gi;
     while ((m = commentRefRe.exec(rest))) {
-      if (commentIds.has(m[1])) return true;
+      if (isVerifiedAnchor(m[1], false)) return true;
     }
   }
 
@@ -717,6 +815,22 @@ export function resolveGitHubStatus(input: {
     }
   }
 
+  // Trusted thread comments that can anchor evidence references (see isVerifiedCommentAnchor).
+  // Only valid (trusted author + current HEAD + same 업무 ID + handoff) marker events qualify, so
+  // a plain body comment, an untrusted third-party comment or a stale-SHA comment never anchors.
+  const approvalAnchorCommentIds: string[] = [];
+  const completionAnchorCommentIds: string[] = [];
+  for (const ev of effective) {
+    if (!ev.commentId) continue;
+    if (ev.tag === "OWNER_APPROVED" || ev.tag === "FINAL_APPROVED" || ev.tag === "QA_PASS") {
+      approvalAnchorCommentIds.push(ev.commentId);
+    }
+    if (ev.tag === "FINAL_APPROVED" || ev.tag === "WORK_COMPLETED" || ev.tag === "QA_PASS") {
+      completionAnchorCommentIds.push(ev.commentId);
+    }
+  }
+  if (latestReadyId) approvalAnchorCommentIds.push(latestReadyId);
+
   type StateEvent = { status: GitHubStatus; note: string; tag: GitHubMarkerTag; commentId: string | null; at: string | null };
   let state: StateEvent | null = null;
   let activePass: EffectiveEvent | null = null;
@@ -730,10 +844,12 @@ export function resolveGitHubStatus(input: {
   let ignoredUnverifiedCompletionMarkers = 0;
   let holdSuppressedMarkers = 0;
 
-  // Evidence for FINAL_APPROVED / WORK_COMPLETED must link to THIS item: same repository, this
-  // PR/issue number (or a linked issue), a real comment ID in this thread, or a SHA distinct
-  // from the bare HEAD declaration.
-  const evidenceContext = (pass: EffectiveEvent | null): ConcreteEvidenceContext => ({
+  // Evidence for FINAL_APPROVED / WORK_COMPLETED must link to THIS item and be verifiable from
+  // the actual thread data: same repository + this PR/issue number (or a linked issue), a real
+  // `#issuecomment-<id>` whose comment is a trusted QA/approval (or completion) anchor, a commit
+  // SHA distinct from the bare HEAD declaration, or a release tag. A bare self-PR link, a
+  // non-existent comment ID, a plain comment or self-citation never verifies an action.
+  const evidenceContext = (pass: EffectiveEvent | null, self?: EffectiveEvent | null): ConcreteEvidenceContext => ({
     repo,
     number: itemNumber,
     headSha: head,
@@ -741,6 +857,9 @@ export function resolveGitHubStatus(input: {
     handoffCommentId: latestReadyEvent?.commentId ?? null,
     validCommentIds: allCommentIds,
     linkedIssueNumbers,
+    approvalAnchorCommentIds,
+    completionAnchorCommentIds,
+    selfCommentId: self?.commentId ?? null,
   });
 
   for (const ev of effective) {
@@ -780,7 +899,7 @@ export function resolveGitHubStatus(input: {
         !!activePass &&
         effectiveEventOrder(activePass, ev) < 0 &&
         effectiveEventOrder(latestReadyEvent, activePass) < 0;
-      if (activePass && !holdActive && chainOrdered && hasConcreteEvidence(ev.body, head, "approval", evidenceContext(activePass))) {
+      if (activePass && !holdActive && chainOrdered && hasConcreteEvidence(ev.body, head, "approval", evidenceContext(activePass, ev))) {
         finalApproved = ev;
         // A newer final approval restarts the completion wait (completion must come AFTER it).
         completion = null;
@@ -799,7 +918,7 @@ export function resolveGitHubStatus(input: {
         effectiveEventOrder(latestReadyEvent, activePass) < 0 &&
         effectiveEventOrder(activePass, finalApproved) < 0 &&
         effectiveEventOrder(finalApproved, ev) < 0;
-      if (activePass && finalApproved && !holdActive && chainOrdered && hasConcreteEvidence(ev.body, head, "completion", evidenceContext(activePass))) {
+      if (activePass && finalApproved && !holdActive && chainOrdered && hasConcreteEvidence(ev.body, head, "completion", evidenceContext(activePass, ev))) {
         completion = ev;
       } else {
         // Missing valid [QA_PASS] chain, completion before approval, or missing concrete
@@ -845,8 +964,8 @@ export function resolveGitHubStatus(input: {
     activePass.businessId === businessId &&
     finalApproved.businessId === businessId &&
     completion.businessId === businessId &&
-    hasConcreteEvidence(finalApproved.body, head, "approval", evidenceContext(activePass)) &&
-    hasConcreteEvidence(completion.body, head, "completion", evidenceContext(activePass)) &&
+    hasConcreteEvidence(finalApproved.body, head, "approval", evidenceContext(activePass, finalApproved)) &&
+    hasConcreteEvidence(completion.body, head, "completion", evidenceContext(activePass, completion)) &&
     !!last &&
     (last.tag === "FINAL_APPROVED" || last.tag === "WORK_COMPLETED") &&
     last.sha === head;
