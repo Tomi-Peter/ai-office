@@ -49,3 +49,36 @@ export async function writeOffice(path:string,b:any){
  }
  throw new Error("지원하지 않는 요청");
 }
+const REPORT_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export type ReportDeleteErrorCode="invalid_id"|"auth"|"forbidden"|"not_found"|"no_row"|"ambiguous"|"bad_response"|"server"|"network";
+export class ReportDeleteError extends Error{
+ readonly code:ReportDeleteErrorCode;
+ constructor(code:ReportDeleteErrorCode,message:string){super(message);this.name="ReportDeleteError";this.code=code}
+}
+// Deletes exactly one report through PostgREST with the owner's Supabase Auth session.
+// Success is reported only for HTTP 2xx AND exactly one returned row whose id matches the request.
+export async function deleteReport(id:string):Promise<{ok:true;id:string}>{
+ if(typeof id!=="string"||!REPORT_ID.test(id))throw new ReportDeleteError("invalid_id","보고서 ID 형식이 올바르지 않아 삭제하지 않았습니다.");
+ const target=id.toLowerCase();
+ let token:string;
+ try{token=await access()}catch{throw new ReportDeleteError("auth","로그인 세션이 없거나 만료되었습니다. 다시 로그인한 뒤 시도해 주세요.")}
+ let r:Response;
+ try{
+  r=await fetch(SUPABASE_URL+"/rest/v1/ai_office_reports?id=eq."+target+"&select=id",{method:"DELETE",headers:{...common,Authorization:"Bearer "+token,Prefer:"return=representation"},signal:AbortSignal.timeout(10000)});
+ }catch(e){
+  const timedOut=e instanceof DOMException&&(e.name==="TimeoutError"||e.name==="AbortError");
+  throw new ReportDeleteError("network",timedOut?"삭제 요청 시간이 초과되었습니다. 목록을 확인한 뒤 다시 시도해 주세요.":"네트워크 오류로 삭제하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요.");
+ }
+ if(r.status===401)throw new ReportDeleteError("auth","로그인이 만료되었습니다. 다시 로그인한 뒤 시도해 주세요.");
+ if(r.status===403)throw new ReportDeleteError("forbidden","이 보고서를 삭제할 권한이 없습니다.");
+ if(r.status===404)throw new ReportDeleteError("not_found","이미 삭제되었거나 찾을 수 없는 보고서입니다.");
+ if(!r.ok)throw new ReportDeleteError("server","보고서를 삭제하지 못했습니다 (HTTP "+r.status+"). 잠시 후 다시 시도해 주세요.");
+ let rows:unknown;
+ try{rows=await r.json()}catch{throw new ReportDeleteError("bad_response","삭제 결과를 확인하지 못했습니다. 목록을 새로고침해 확인해 주세요.")}
+ if(!Array.isArray(rows))throw new ReportDeleteError("bad_response","삭제 결과를 확인하지 못했습니다. 목록을 새로고침해 확인해 주세요.");
+ if(rows.length===0)throw new ReportDeleteError("no_row","삭제된 보고서가 없습니다. 이미 삭제되었거나 삭제 권한이 없을 수 있습니다.");
+ if(rows.length!==1)throw new ReportDeleteError("ambiguous","예상과 다른 삭제 결과라 삭제를 확정하지 않았습니다. 목록을 새로고침해 확인해 주세요.");
+ const deletedId=(rows[0] as {id?:unknown})?.id;
+ if(typeof deletedId!=="string"||deletedId.toLowerCase()!==target)throw new ReportDeleteError("ambiguous","삭제된 보고서 ID가 요청과 달라 삭제를 확정하지 않았습니다. 목록을 새로고침해 확인해 주세요.");
+ return {ok:true,id:deletedId};
+}
