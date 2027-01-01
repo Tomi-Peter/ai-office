@@ -1,7 +1,7 @@
 import {getOffice,writeOffice,deleteReport} from "./api";
-import {REPORT_STATUS_META,REPORT_STATUS_VALUES,statusTone,statusLabel,STATUS_AUTHORITY_NOTE,statusSourceLabel,actorKindLabel} from "./statuses";
+import {UI_STATUS_META,UI_STATUS_VALUES,displayStatus,statusTone,statusLabel,STATUS_AUTHORITY_NOTE,statusSourceLabel,actorKindLabel} from "./statuses";
 import {useEffect,useRef,useState} from "react";
-import {Bot,ClipboardList,Users,RefreshCw,Search,Plus,ShieldCheck,Copy,X,Check,CheckCircle,UserRound,Link2,Menu,Maximize2,AlertCircle,Trash2,Hourglass,CirclePlay,OctagonAlert,RotateCcw} from "lucide-react";
+import {Bot,ClipboardList,Users,RefreshCw,Search,Plus,ShieldCheck,Copy,X,Check,CheckCircle,Link2,Menu,Maximize2,AlertCircle,Trash2,Hourglass,CirclePlay,OctagonAlert,RotateCcw} from "lucide-react";
 
 type StatusHistoryEntry={from_status?:string|null;to_status:string;actor_kind?:string|null;actor?:string|null;basis?:string|null;created_at?:string|null};
 type Report={id:string;agent:string;department:string;status:string;summary:string;detail:string|null;created_at:string;
@@ -16,7 +16,7 @@ const title={reports:"업무 보고",agents:"에이전트 연결"};
 const fmt=(s:string)=>new Intl.DateTimeFormat("ko-KR",{timeZone:"Asia/Seoul",month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",hour12:false}).format(new Date(s));
 const safeFmt=(s?:string|null)=>s&&!Number.isNaN(new Date(s).getTime())?fmt(s):"";
 const statusBadgeClass=(s:string)=>"status s-"+statusTone(s);
-const STATUS_ICON:Record<string,IconComponent>={대기:Hourglass,진행중:CirclePlay,"QA 검증중":ShieldCheck,HOLD:OctagonAlert,"내 차례":UserRound,완료:CheckCircle};
+const STATUS_ICON:Record<string,IconComponent>={대기:Hourglass,진행중:CirclePlay,"QA 검증중":ShieldCheck,HOLD:OctagonAlert,완료:CheckCircle};
 const tint=(n:string)=>["violet","blue","green","amber","pink"][Array.from(n).reduce((a,c)=>a+c.charCodeAt(0),0)%5];
 const profile=(name:string)=>{
  const n=name.trim().toLowerCase();
@@ -95,7 +95,7 @@ function ReportDetailModal({report,onClose,onDeleted}:{report:Report;onClose:()=
     <Avatar name={report.agent}/>
     <div className="reportModalWho">
      <div className="reportModalNameRow"><h2 id="reportModalTitle">{report.agent}</h2><span className={statusBadgeClass(report.status)}>{statusLabel(report.status)}</span></div>
-     <p className="reportModalSub"><span>{report.department}</span><i aria-hidden="true">·</i><time dateTime={report.created_at}>{fmt(report.created_at)}</time></p>
+     <p className="reportModalSub"><span>{report.department}</span><i aria-hidden="true">·</i><time dateTime={report.created_at}>{fmt(report.created_at)}</time>{report.status!==displayStatus(report.status)&&<><i aria-hidden="true">·</i><span>원본 상태: {report.status}</span></>}</p>
     </div>
     <button className="reportClose" type="button" aria-label="보고 상세 닫기" onClick={onClose}><X size={22}/></button>
    </header>
@@ -156,12 +156,12 @@ export default function Office({onLogout}:{onLogout:()=>void}){
  const copy=async(s:string,id:string)=>{try{await navigator.clipboard.writeText(s);setCopied(id);setTimeout(()=>setCopied(""),1600)}catch{setNotice("복사할 수 없습니다. 텍스트를 직접 선택해 주세요.")}};
  const departments=Array.from(new Set(reports.map(r=>r.department)));
  const active=agents.filter(a=>a.active);
- const reportCounts:Record<string,number>={all:reports.length};REPORT_STATUS_VALUES.forEach(s=>{reportCounts[s]=reports.filter(r=>r.status===s).length});
- const statItems:StatItem[]=[{key:"전체",label:"전체 보고",count:reportCounts.all,Icon:ClipboardList,tone:"violet"},...REPORT_STATUS_META.map(m=>({key:m.value,label:m.label,count:reportCounts[m.value],Icon:STATUS_ICON[m.value],tone:m.tone as string}))];
+ const reportCounts:Record<string,number>={all:reports.length};UI_STATUS_VALUES.forEach(s=>{reportCounts[s]=reports.filter(r=>displayStatus(r.status)===s).length});
+ const statItems:StatItem[]=[{key:"전체",label:"전체 보고",count:reportCounts.all,Icon:ClipboardList,tone:"violet"},...UI_STATUS_META.map(m=>({key:m.value,label:m.label,count:reportCounts[m.value],Icon:STATUS_ICON[m.value],tone:m.tone as string}))];
  const renderStat=(s:StatItem)=>{const Icon=s.Icon;return <div className="stat" key={s.key} data-stat={s.key}><span className={"statIcon "+s.tone}><Icon size={23}/></span><div><p>{s.label}</p><strong>{s.count}</strong></div></div>};
  const match=(s:string)=>s.toLowerCase().includes(q.trim().toLowerCase());
- const displayReports=reports.filter(r=>(filter==="전체"||r.status===filter)&&(dept==="전체"||r.department===dept)&&match(r.agent+" "+r.department+" "+r.summary+" "+(r.detail||"")));
- const STATUS_TABS=["전체",...REPORT_STATUS_VALUES];
+ const displayReports=reports.filter(r=>(filter==="전체"||displayStatus(r.status)===filter)&&(dept==="전체"||r.department===dept)&&match(r.agent+" "+r.department+" "+r.summary+" "+(r.detail||"")));
+ const STATUS_TABS=["전체",...UI_STATUS_VALUES];
  const hasFilters=filter!=="전체"||dept!=="전체"||q.trim()!=="";
  const filterSummary=[filter!=="전체"?"상태: "+statusLabel(filter):"",dept!=="전체"?"부서: "+dept:"",q.trim()?'검색: "'+q.trim()+'"':""].filter(Boolean).join(" · ");
  const resetFilters=()=>{setFilter("전체");setDept("전체");setQ("")};
@@ -204,7 +204,7 @@ POST는 Prefer: return=minimal 헤더를 사용합니다. HTTP 2xx 응답만 성
    </div>
   </main>
   {(modal||key)&&<div className="modalBackdrop" onClick={()=>{if(!busy&&!key)setModal(null)}}><section className="modal" role="dialog" aria-modal="true" onClick={e=>e.stopPropagation()}><div className="modalTop"><h2>{key?"에이전트 연결 정보":modal==="agent"?"에이전트 등록":"업무 보고 작성"}</h2><button className="smallIcon" aria-label="닫기" onClick={()=>{if(!busy){setModal(null);setKey(null)}}}><X size={22}/></button></div>
-  {key?<div className="modalBody"><div className="notice">연결 키는 지금 한 번만 표시됩니다. 안전한 환경변수에 저장하세요.</div><label>OFFICE_API_KEY</label><div className="secretRow"><code>{key.apikey}</code><AppButton onClick={()=>copy(key.apikey,"api")}><Copy size={15}/>{copied==="api"?"복사됨":"복사"}</AppButton></div><label>OFFICE_AGENT_TOKEN</label><div className="secretRow"><code>{key.token}</code><AppButton onClick={()=>copy(key.token,"token")}><Copy size={15}/>{copied==="token"?"복사됨":"복사"}</AppButton></div><label>에이전트에게 전달할 연결 지시</label><pre className="prompt">{guideText(key)}</pre><AppButton className="primary" onClick={()=>copy(guideText(key),"prompt")}><Copy size={17}/>{copied==="prompt"?"복사됨":"연결 프롬프트 복사"}</AppButton><AppButton onClick={()=>{setKey(null);setModal(null)}}>닫기</AppButton></div>:modal==="agent"?<form className="modalBody" onSubmit={async e=>{e.preventDefault();const r=await write("agent",{name,department});if(r){setKey(r as Key);setModal(null);setName("");setDepartment("")}}}><label>에이전트 이름<input value={name} onChange={e=>setName(e.target.value)} maxLength={80} placeholder="예: Pickle" required/></label><label>부서<input value={department} onChange={e=>setDepartment(e.target.value)} maxLength={80} placeholder="예: 개발" required/></label><p className="securityNote">등록 시 별도 키를 발급하며 키를 저장한 에이전트만 해당 이름으로 메시지와 보고를 보낼 수 있습니다.</p>{notice&&<p className="alert">{notice}</p>}<button className="btn primary" disabled={busy||!name.trim()||!department.trim()} type="submit">{busy?"등록 중":"등록 및 연결 키 발급"}</button></form>:<form className="modalBody" onSubmit={async e=>{e.preventDefault();const r=await write("report",{status,summary,detail});if(r){setModal(null);setSummary("");setDetail("");setNotice("보고를 등록했습니다.")}}}><label>상태<select value={status} onChange={e=>setStatus(e.target.value)}>{REPORT_STATUS_VALUES.map(s=><option key={s} value={s}>{statusLabel(s)}</option>)}</select></label><p className="securityNote">{STATUS_AUTHORITY_NOTE}</p><label>요약<input value={summary} onChange={e=>setSummary(e.target.value)} maxLength={300} required placeholder="업무 내용 한 줄 요약"/></label><label>세부 내용<textarea value={detail} onChange={e=>setDetail(e.target.value)} maxLength={4000} placeholder="개인정보 및 인증 정보는 제외해 주세요."/></label>{notice&&<p className="alert">{notice}</p>}<button className="btn primary" type="submit" disabled={busy||!summary.trim()}>{busy?"저장 중":"업무 보고 등록"}</button></form>}
+  {key?<div className="modalBody"><div className="notice">연결 키는 지금 한 번만 표시됩니다. 안전한 환경변수에 저장하세요.</div><label>OFFICE_API_KEY</label><div className="secretRow"><code>{key.apikey}</code><AppButton onClick={()=>copy(key.apikey,"api")}><Copy size={15}/>{copied==="api"?"복사됨":"복사"}</AppButton></div><label>OFFICE_AGENT_TOKEN</label><div className="secretRow"><code>{key.token}</code><AppButton onClick={()=>copy(key.token,"token")}><Copy size={15}/>{copied==="token"?"복사됨":"복사"}</AppButton></div><label>에이전트에게 전달할 연결 지시</label><pre className="prompt">{guideText(key)}</pre><AppButton className="primary" onClick={()=>copy(guideText(key),"prompt")}><Copy size={17}/>{copied==="prompt"?"복사됨":"연결 프롬프트 복사"}</AppButton><AppButton onClick={()=>{setKey(null);setModal(null)}}>닫기</AppButton></div>:modal==="agent"?<form className="modalBody" onSubmit={async e=>{e.preventDefault();const r=await write("agent",{name,department});if(r){setKey(r as Key);setModal(null);setName("");setDepartment("")}}}><label>에이전트 이름<input value={name} onChange={e=>setName(e.target.value)} maxLength={80} placeholder="예: Pickle" required/></label><label>부서<input value={department} onChange={e=>setDepartment(e.target.value)} maxLength={80} placeholder="예: 개발" required/></label><p className="securityNote">등록 시 별도 키를 발급하며 키를 저장한 에이전트만 해당 이름으로 메시지와 보고를 보낼 수 있습니다.</p>{notice&&<p className="alert">{notice}</p>}<button className="btn primary" disabled={busy||!name.trim()||!department.trim()} type="submit">{busy?"등록 중":"등록 및 연결 키 발급"}</button></form>:<form className="modalBody" onSubmit={async e=>{e.preventDefault();const r=await write("report",{status,summary,detail});if(r){setModal(null);setSummary("");setDetail("");setNotice("보고를 등록했습니다.")}}}><label>상태<select value={status} onChange={e=>setStatus(e.target.value)}>{UI_STATUS_VALUES.map(s=><option key={s} value={s}>{statusLabel(s)}</option>)}</select></label><p className="securityNote">{STATUS_AUTHORITY_NOTE}</p><label>요약<input value={summary} onChange={e=>setSummary(e.target.value)} maxLength={300} required placeholder="업무 내용 한 줄 요약"/></label><label>세부 내용<textarea value={detail} onChange={e=>setDetail(e.target.value)} maxLength={4000} placeholder="개인정보 및 인증 정보는 제외해 주세요."/></label>{notice&&<p className="alert">{notice}</p>}<button className="btn primary" type="submit" disabled={busy||!summary.trim()}>{busy?"저장 중":"업무 보고 등록"}</button></form>}
   </section></div>}
   {viewing&&<ReportDetailModal key={viewing.id} report={viewing} onClose={()=>setViewingId(null)} onDeleted={reportDeleted}/>}
   {toast&&<div className="toast" role="status"><CheckCircle size={17} aria-hidden="true"/><span>{toast}</span></div>}
