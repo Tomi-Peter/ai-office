@@ -5,13 +5,18 @@
 //
 // The first three historical values ('완료', '진행중', '내 차례') keep their exact spelling
 // so existing ai_office_reports rows stay valid without reclassification.
+//
+// `value` is the internal DB/API status stored in ai_office_reports.status and used in
+// filters, counts, authority guards and history rows. It must never change here.
+// `label` is the display-only text rendered in the UI. Issue #4 renames only the label of
+// '내 차례' to '대표 승인 대기'; the stored value stays '내 차례'.
 export const REPORT_STATUS_META = [
-  {value:"대기", tone:"gray", meaning:"요청 등록 후 착수 증거 없음"},
-  {value:"진행중", tone:"blue", meaning:"개발 착수 확인"},
-  {value:"QA 검증중", tone:"purple", meaning:"후보 제출 · 개발자 자체검증 완료"},
-  {value:"HOLD", tone:"red", meaning:"결함 · 필수 NOT_TESTED · 승인 기준 미충족"},
-  {value:"내 차례", tone:"orange", meaning:"오너 승인 · 선택 대기"},
-  {value:"완료", tone:"green", meaning:"필수 검증 PASS + 해당 작업 승인 완료"},
+  {value:"대기", label:"대기", tone:"gray", meaning:"요청 등록 후 착수 증거 없음"},
+  {value:"진행중", label:"진행중", tone:"blue", meaning:"개발 착수 확인"},
+  {value:"QA 검증중", label:"QA 검증중", tone:"purple", meaning:"후보 제출 · 개발자 자체검증 완료"},
+  {value:"HOLD", label:"HOLD", tone:"red", meaning:"결함 · 필수 NOT_TESTED · 승인 기준 미충족"},
+  {value:"내 차례", label:"대표 승인 대기", tone:"orange", meaning:"오너 승인 · 선택 대기"},
+  {value:"완료", label:"완료", tone:"green", meaning:"필수 검증 PASS + 해당 작업 승인 완료"},
 ] as const;
 
 export type ReportStatus = (typeof REPORT_STATUS_META)[number]["value"];
@@ -24,8 +29,13 @@ export function isReportStatus(value: unknown): value is ReportStatus {
   return typeof value === "string" && (REPORT_STATUS_VALUES as readonly string[]).includes(value);
 }
 
-export function statusMeta(status: string): {value:string; tone:StatusTone; meaning:string} {
-  return REPORT_STATUS_META.find(m=>m.value===status) ?? {value:status, tone:"gray", meaning:"알 수 없는 상태"};
+export function statusMeta(status: string): {value:string; label:string; tone:StatusTone; meaning:string} {
+  return REPORT_STATUS_META.find(m=>m.value===status) ?? {value:status, label:status, tone:"gray", meaning:"알 수 없는 상태"};
+}
+
+/** Display-only label for a status value ('내 차례' → '대표 승인 대기'). Unknown values render as-is. */
+export function statusLabel(status: string): string {
+  return statusMeta(status).label;
 }
 
 /** CSS tone token used by `.status.s-{tone}` badges; unknown values fall back to neutral gray. */
@@ -112,7 +122,7 @@ export function statusAuthorityMessage(actor: StatusActorKind, status: unknown):
   }
   if (!isReportStatus(status)) return "허용되지 않은 보고 상태입니다.";
   if (status === "완료") return "완료 상태는 독립 QA PASS를 확인한 오너만 지정할 수 있습니다. 에이전트·PM은 완료나 QA_PASS를 스스로 선언할 수 없습니다.";
-  if (status === "내 차례") return "내 차례 상태는 PM 또는 오너가 검증 후 지정할 수 있습니다.";
+  if (status === "내 차례") return statusLabel("내 차례")+" 상태는 PM 또는 오너가 검증 후 지정할 수 있습니다.";
   return "이 행위자는 해당 상태로 변경할 수 없습니다.";
 }
 

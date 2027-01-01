@@ -89,4 +89,4 @@ export async function deleteReport(id:string):Promise<{ok:true;id:string}>{
 }
 // Re-exported so callers that only import the API layer still get the synced 6-status list
 // and the shared transition authority validator.
-export {REPORT_STATUS_VALUES,isReportStatus,REPORT_STATUS_META,statusTone,isOwnerOnlyStatus,isQaPassDeclaration,canSetReportStatus,assertStatusAuthority,StatusAuthorityError,statusSourceLabel,actorKindLabel,STATUS_AUTHORITY_NOTE} from "./statuses";
+export {REPORT_STATUS_VALUES,isReportStatus,REPORT_STATUS_META,statusTone,statusLabel,isOwnerOnlyStatus,isQaPassDeclaration,canSetReportStatus,assertStatusAuthority,StatusAuthorityError,statusSourceLabel,actorKindLabel,STATUS_AUTHORITY_NOTE} from "./statuses";
