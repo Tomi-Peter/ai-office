@@ -30,6 +30,19 @@ export function normalizeReportStatus(status: string): string {
   return LEGACY_STATUS_DISPLAY_MAP[status] ?? status;
 }
 
+// PR #6 (5-status simplification) named exports, kept as aliases of the same 5-status contract:
+// stat cards, filter tabs and the compose select render UI_STATUS_META / UI_STATUS_VALUES only
+// (전체 + 5 statuses), and every stored status is bucketed through displayStatus() so legacy
+// '내 차례' rows count and show as HOLD.
+/** Statuses rendered in the UI (stat cards, filter tabs, compose select): the 5 visible statuses. */
+export const UI_STATUS_META = REPORT_STATUS_META;
+export const UI_STATUS_VALUES: readonly ReportStatus[] = REPORT_STATUS_VALUES;
+
+/** Maps a stored status to the status shown in the UI: legacy '내 차례' counts and shows as 'HOLD'. */
+export function displayStatus(status: string): string {
+  return normalizeReportStatus(status);
+}
+
 export function isReportStatus(value: unknown): value is ReportStatus {
   return typeof value === "string" && (REPORT_STATUS_VALUES as readonly string[]).includes(value);
 }
